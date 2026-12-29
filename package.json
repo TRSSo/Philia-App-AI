@@ -1,0 +1,36 @@
+{
+  "name": "philia-app-ai",
+  "version": "0.1.0",
+  "description": "Philia 多模型智能体与跨插件能力编排官方应用插件",
+  "license": "LGPL-3.0",
+  "author": "TimeRainStarSky",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "lint": "biome check --write src",
+    "compile": "node -e \"fs.rmSync('lib',{recursive:true,force:true})\" && tsc",
+    "minify": "minify lib",
+    "build": "pnpm lint && pnpm compile && pnpm minify",
+    "export-schema": "node scripts/export-schema.mjs --check",
+    "sync-schema": "node scripts/export-schema.mjs --sync",
+    "test": "node scripts/run-tests.mjs"
+  },
+  "dependencies": {
+    "philia": "workspace:^",
+    "typebox": "^1.4.12",
+    "ulid": "^3.0.2",
+    "yaml": "^2.9.1"
+  },
+  "imports": {
+    "#*": "./lib/*/index.js",
+    "#*.js": "./lib/*.js"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./*": "./lib/*/index.js",
+    "./*.js": "./lib/*.js",
+    "./package.json": "./package.json"
+  }
+}

@@ -1,0 +1,477 @@
+# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json
+name: Philia-App-AI
+displayName: Philia AI 智能体
+type: app
+role: app
+runtime: typescript
+entry: ./lib/app.js
+capabilities:
+  - ai
+description: 多模型智能体网关、跨插件能力编排、多级隔离记忆与工具落盘插件
+repository: https://github.com/TRSSo/Philia-App-AI
+schema:
+  type: object
+  required:
+    - id
+    - name
+    - command
+    - philia
+  properties:
+    id:
+      type: string
+      minLength: 1
+      format: ulid
+      title: 项目实例 ID
+      x-philia:
+        title: 项目实例 ID
+        autoGenerate: ulid
+        readonly: true
+        widget: hidden
+        order: 1
+    name:
+      type: string
+      minLength: 1
+      default: Philia-App-AI
+      title: 应用插件名称
+      x-philia:
+        title: 应用插件名称
+        readonly: true
+        skipInWizard: true
+        order: 2
+    plugin:
+      type: string
+      default: Philia-App-AI
+      title: 绑定 TypeScript 插件目录名
+      x-philia:
+        title: 绑定 TypeScript 插件目录名
+        omitIfEmpty: true
+        readonly: true
+        skipInWizard: true
+        order: 3
+    command:
+      type: object
+      required:
+        - prefix
+        - split
+      properties:
+        prefix:
+          type: string
+          default: /
+          title: 命令前缀
+          x-philia:
+            title: 命令前缀
+            prompt: "请输入命令前缀:"
+            widget: text
+            group: 命令插件配置
+            order: 10
+        split:
+          type: string
+          default: " "
+          title: 命令分隔符
+          x-philia:
+            title: 命令分隔符
+            prompt: "请输入命令分隔符:"
+            widget: text
+            group: 命令插件配置
+            order: 11
+      title: 命令插件配置
+      x-philia:
+        title: 命令插件配置
+        group: 命令插件配置
+        order: 10
+    philia:
+      type: object
+      required:
+        - name
+        - type
+        - role
+      properties:
+        name:
+          type: string
+          minLength: 1
+          default: Philia
+          title: Philia 通信端名称
+          x-philia:
+            title: Philia 通信端名称
+            prompt: "请输入 Philia 通信端名称:"
+            widget: text
+            skipInWizard: true
+            group: Philia RPC 通信
+            order: 50
+        type:
+          anyOf:
+            - type: string
+              const: Socket
+            - type: string
+              const: WebSocket
+          default: Socket
+          title: Philia 协议类型
+          x-philia:
+            title: Philia 协议类型
+            prompt: 请选择 Philia 协议类型
+            widget: select
+            options:
+              - label: Socket
+                value: Socket
+              - label: WebSocket
+                value: WebSocket
+            group: Philia RPC 通信
+            order: 51
+        role:
+          anyOf:
+            - type: string
+              const: Server
+            - type: string
+              const: Client
+          default: Client
+          title: Philia 协议端类型
+          x-philia:
+            title: Philia 协议端类型
+            prompt: 请选择 Philia 协议端类型
+            widget: select
+            options:
+              - label: 服务端
+                value: Server
+              - label: 客户端
+                value: Client
+            group: Philia RPC 通信
+            order: 52
+        path:
+          anyOf:
+            - type: string
+            - type: integer
+              minimum: 1
+              maximum: 65535
+            - type: array
+              items:
+                type: string
+                minLength: 1
+              minItems: 1
+          title: Philia 连接/监听地址
+          x-philia:
+            title: Philia 连接/监听地址
+            group: Philia RPC 通信
+            order: 53
+            variants:
+              - when:
+                  - path: ./type
+                    equals: Socket
+                  - path: ./role
+                    equals: Server
+                schema:
+                  type: string
+                  title: Socket 监听路径
+                  description: 留空默认使用项目目录下的 Philia 套接字，也可填 tcp://host:port
+                  x-philia:
+                    title: Socket 监听路径
+                    prompt: "请输入 Socket 监听路径 (留空默认 Philia):"
+                    placeholder: Philia 或 tcp://127.0.0.1:2536
+                    widget: text
+                    omitIfEmpty: true
+                    skipInWizard: true
+              - when:
+                  - path: ./type
+                    equals: Socket
+                  - path: ./role
+                    equals: Client
+                schema:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    minLength: 1
+                  title: 连接的 Socket 服务端项目
+                  x-philia:
+                    title: 连接的 Socket 服务端项目
+                    prompt: 请选择项目
+                    widget: multiselect
+                    source: socket-servers-impl
+                    allowCustom: true
+                    customPrompt: "请输入 Philia Socket 服务器地址，多个按半角逗号分隔:"
+                    customSeparator: ","
+                    customTransform: socket-uri
+              - when:
+                  - path: ./type
+                    equals: WebSocket
+                  - path: ./role
+                    equals: Server
+                schema:
+                  type: integer
+                  minimum: 1
+                  maximum: 65535
+                  default: 2536
+                  title: WebSocket 监听端口
+                  x-philia:
+                    title: WebSocket 监听端口
+                    prompt: "请输入 Philia WebSocket 服务器监听端口:"
+                    widget: port
+              - when:
+                  - path: ./type
+                    equals: WebSocket
+                  - path: ./role
+                    equals: Client
+                schema:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    minLength: 1
+                    format: ws-url
+                  default:
+                    - ws://localhost:2536
+                  title: WebSocket 服务端地址列表
+                  x-philia:
+                    title: WebSocket 服务端地址列表
+                    prompt: "请输入 Philia WebSocket 服务器地址，多个按半角逗号分隔:"
+                    widget: tags
+                    customSeparator: ","
+        http:
+          type: object
+          required:
+            - port
+          properties:
+            port:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              title: HTTP RPC 附加端口
+              x-philia:
+                title: HTTP RPC 附加端口
+                prompt: "请输入 HTTP RPC 监听端口:"
+                widget: port
+            path:
+              type: string
+              title: HTTP 路由前缀
+              x-philia:
+                title: HTTP 路由前缀
+                placeholder: /philia
+                widget: text
+                omitIfEmpty: true
+            access_token:
+              type: string
+              title: HTTP Bearer Token
+              x-philia:
+                title: HTTP Bearer Token
+                widget: password
+                secret: true
+                omitIfEmpty: true
+          title: 附加 HTTP RPC 服务
+          x-philia:
+            title: 附加 HTTP RPC 服务
+            group: Philia RPC 通信
+            skipInWizard: true
+            when:
+              path: ./role
+              equals: Server
+            order: 54
+        opts:
+          type: object
+          patternProperties:
+            ^[\s\S]*$: {}
+          title: 底层连接参数
+          x-philia:
+            title: 底层连接参数
+            widget: hidden
+            readonly: true
+            skipInWizard: true
+        logger:
+          type: object
+          properties:
+            level:
+              anyOf:
+                - type: string
+                  const: ALL
+                - type: string
+                  const: TRACE
+                - type: string
+                  const: DEBUG
+                - type: string
+                  const: INFO
+                - type: string
+                  const: WARN
+                - type: string
+                  const: ERROR
+                - type: string
+                  const: FATAL
+                - type: string
+                  const: MARK
+                - type: string
+                  const: OFF
+              title: 日志等级
+              x-philia:
+                title: 日志等级
+                prompt: 请选择项目日志等级
+                widget: select
+                options:
+                  - label: ALL
+                    value: ALL
+                  - label: TRACE
+                    value: TRACE
+                  - label: DEBUG
+                    value: DEBUG
+                  - label: INFO
+                    value: INFO
+                  - label: WARN
+                    value: WARN
+                  - label: ERROR
+                    value: ERROR
+                  - label: FATAL
+                    value: FATAL
+                  - label: MARK
+                    value: MARK
+                  - label: OFF
+                    value: OFF
+                omitIfEmpty: true
+                group: 日志与管理
+                order: 90
+          title: 日志配置
+          x-philia:
+            title: 日志配置
+            group: 日志与管理
+            skipInWizard: true
+            order: 90
+      title: Philia RPC 通信配置
+      x-philia:
+        title: Philia RPC 通信配置
+        group: Philia RPC 通信
+        order: 50
+    ai:
+      type: object
+      required:
+        - defaultPersonaName
+        - systemPrompt
+      properties:
+        defaultPersonaName:
+          type: string
+          minLength: 1
+          default: Philia 助手
+          title: 默认助手名称
+          x-philia:
+            title: 默认助手名称
+            widget: text
+            group: 智能体设置
+            order: 20
+        systemPrompt:
+          type: string
+          minLength: 1
+          default: 你是一个专业、简洁、可靠的群聊与私聊智能助手。优先直接回答用户问题，按需调用可用能力工具，绝不伪造工具执行结果。
+          title: 默认系统提示词
+          x-philia:
+            title: 默认系统提示词
+            widget: text
+            group: 智能体设置
+            order: 21
+        groupTrigger:
+          type: object
+          required:
+            - debounceIdleMs
+            - debounceMaxWaitMs
+            - ambientEnabled
+            - allowLocalhostEndpoints
+          properties:
+            debounceIdleMs:
+              type: integer
+              minimum: 0
+              maximum: 15000
+              default: 2000
+              title: 连续输入合并等待 (ms)
+              x-philia:
+                title: 连续输入合并等待 (ms)
+                widget: number
+                order: 1
+            debounceMaxWaitMs:
+              type: integer
+              minimum: 0
+              maximum: 30000
+              default: 8000
+              title: 合并最大等待上限 (ms)
+              x-philia:
+                title: 合并最大等待上限 (ms)
+                widget: number
+                order: 2
+            ambientEnabled:
+              type: boolean
+              default: false
+              title: 启用群聊潜伏旁听门控
+              x-philia:
+                title: 启用群聊潜伏旁听门控
+                widget: checkbox
+                order: 3
+            allowLocalhostEndpoints:
+              type: boolean
+              default: false
+              title: 允许连接本机回环模型端点 (Ollama/vLLM)
+              x-philia:
+                title: 允许连接本机回环模型端点 (Ollama/vLLM)
+                widget: checkbox
+                order: 4
+          title: 群聊触发与安全策略
+          x-philia:
+            title: 群聊触发与安全策略
+            group: 智能体设置
+            order: 22
+      title: AI 核心默认配置
+      x-philia:
+        title: AI 核心默认配置
+        group: 智能体设置
+        order: 20
+    logger:
+      type: object
+      properties:
+        level:
+          anyOf:
+            - type: string
+              const: ALL
+            - type: string
+              const: TRACE
+            - type: string
+              const: DEBUG
+            - type: string
+              const: INFO
+            - type: string
+              const: WARN
+            - type: string
+              const: ERROR
+            - type: string
+              const: FATAL
+            - type: string
+              const: MARK
+            - type: string
+              const: OFF
+          title: 日志等级
+          x-philia:
+            title: 日志等级
+            prompt: 请选择项目日志等级
+            widget: select
+            options:
+              - label: ALL
+                value: ALL
+              - label: TRACE
+                value: TRACE
+              - label: DEBUG
+                value: DEBUG
+              - label: INFO
+                value: INFO
+              - label: WARN
+                value: WARN
+              - label: ERROR
+                value: ERROR
+              - label: FATAL
+                value: FATAL
+              - label: MARK
+                value: MARK
+              - label: OFF
+                value: OFF
+            omitIfEmpty: true
+            group: 日志与管理
+            order: 90
+      title: 日志配置
+      x-philia:
+        title: 日志配置
+        group: 日志与管理
+        skipInWizard: true
+        order: 90
+  title: Philia-App-AI 应用插件配置
+  x-philia:
+    title: Philia-App-AI 应用插件配置
+  $schema: https://json-schema.org/draft/2020-12/schema
