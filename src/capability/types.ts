@@ -27,6 +27,8 @@ export interface DelegateRecord {
   requiredRole: RoleLevel
   enabled: boolean
   timeoutMs: number
+  forwardCapturedImages: boolean
+  injectCapturedImagesToVision: boolean
   updatedAt: number
 }
 

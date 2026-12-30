@@ -25,6 +25,24 @@ export function createAiManagerHandles(
       routing: runtime.saveRouting(data?.routing ?? data ?? {}),
     }),
 
+    "ai.getBuiltinConfig": async () => ({ config: runtime.getBuiltinConfigMasked() }),
+    "ai.saveBuiltinConfig": async (data: any) => ({
+      config: runtime.saveBuiltinConfig(data?.config ?? data ?? {}),
+    }),
+    "ai.listPresets": async () => ({ presets: runtime.listPresets() }),
+    "ai.applyPreset": async (data: any) =>
+      runtime.applyPreset(String(data?.id ?? data?.presetId ?? "")),
+    "ai.listReminders": async (data: any) => ({
+      reminders: runtime.reminders.list({
+        scope: data?.scope,
+        status: data?.status,
+        limit: data?.limit,
+      }),
+    }),
+    "ai.deleteReminder": async (data: any) => ({
+      deleted: runtime.reminders.delete(String(data?.id ?? "")),
+    }),
+
     "ai.listPersonas": async () => ({ personas: runtime.listPersonas() }),
     "ai.upsertPersona": async (data: any) => ({
       persona: runtime.upsertPersona(data ?? {}),

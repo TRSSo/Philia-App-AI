@@ -58,10 +58,25 @@ export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<Ll
       }
       if (blocks.length > 0) messages.push({ role: "assistant", content: blocks })
     } else if (msg.role === "tool") {
+      const toolContent: unknown =
+        msg.media && msg.media.length > 0
+          ? [
+              { type: "text", text: msg.content },
+              ...msg.media.map(m => ({
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: m.mimeType,
+                  data: m.base64Data,
+                },
+              })),
+            ]
+          : msg.content
+
       const resultBlock = {
         type: "tool_result",
         tool_use_id: msg.toolCallId ?? "toolu_0",
-        content: msg.content,
+        content: toolContent,
       }
       const prev = messages[messages.length - 1]
       if (

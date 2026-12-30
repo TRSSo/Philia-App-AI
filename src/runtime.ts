@@ -1,6 +1,22 @@
 import path from "node:path"
 import type { Client } from "philia/connect/common"
 import type { BaseContext } from "philia/plugin/context.js"
+import {
+  BUILTIN_PRESETS,
+  type BuiltinCapabilitiesConfig,
+  type BuiltinPresetItem,
+  DEFAULT_BUILTIN_CONFIG,
+  executeTimeAndCalc,
+  extractReadableMarkdown,
+  fetchTextWithCap,
+  generateImageViaProvider,
+  isEligibleForTtsVoice,
+  listEnabledBuiltinCapabilityViews,
+  normalizeBuiltinConfig,
+  ReminderScheduler,
+  runBuiltinWebSearch,
+  synthesizeTtsSpeechViaProvider,
+} from "./builtin/index.js"
 import { DomainDelegateManager, type PeerCapabilityView } from "./capability/delegate.js"
 import { McpStdioPool } from "./capability/mcp/stdio.js"
 import { McpStreamableHttpClient } from "./capability/mcp/streamable-http.js"
@@ -33,7 +49,13 @@ import { assembleDynamicUserTurn, buildStableSystemPrompt } from "./llm/prompt-a
 import type { ChatMessage, MediaAttachment, TokenUsage } from "./llm/types.js"
 import { ArtifactStore } from "./media/artifact-store.js"
 import { MediaCache } from "./media/cache.js"
-import { type PlannedDelivery, planOutboundDelivery } from "./media/delivery.js"
+import {
+  type OutboundRasterAttachment,
+  type OutboundVoiceBubble,
+  type PlannedDelivery,
+  planOutboundDelivery,
+} from "./media/delivery.js"
+import { decodeWireBinary, inspectRasterImage } from "./media/sniff.js"
 import { AiSqliteDb } from "./storage/db.js"
 import { KnowledgeRagStore } from "./storage/knowledge-rag.js"
 import {
@@ -79,6 +101,21 @@ export interface AiTraceEvent {
   payloadJson?: string
 }
 
+export interface MaskedBuiltinCapabilitiesConfig
+  extends Omit<BuiltinCapabilitiesConfig, "webSearch"> {
+  webSearch: Omit<BuiltinCapabilitiesConfig["webSearch"], "apiKey"> & {
+    hasApiKey: boolean
+    apiKeyPreview?: string
+  }
+}
+
+interface TurnMediaBag {
+  outboundImages: OutboundRasterAttachment[]
+  stickerSent: boolean
+  imageGenCount: number
+  toolTainted: boolean
+}
+
 const SENSITIVE_HEADER_RE = /(authorization|api[-_]?key|token|secret|cookie)/i
 
 let latestRuntime: AiRuntime | undefined
@@ -101,6 +138,7 @@ export class AiRuntime {
   readonly artifacts: ArtifactStore
   readonly skills: SkillStore
   readonly delegates: DomainDelegateManager
+  readonly reminders: ReminderScheduler
   readonly mcpStdio: McpStdioPool
   readonly mcpHttp: McpStreamableHttpClient
   readonly security: DualGateSecurityManager
@@ -112,6 +150,8 @@ export class AiRuntime {
   readonly willingnessGate: AmbientWillingnessGate
 
   private aiSection: AISectionConfig
+  private getImplContexts: () => BaseContext[]
+  private fetchImpl?: typeof fetch
   private sessionHistories = new Map<string, ChatMessage[]>()
   private traceFollowers = new Map<Client, string>()
   private closed = false
@@ -124,6 +164,8 @@ export class AiRuntime {
   }) {
     this.dataDir = opts.dataDir || path.resolve(process.cwd(), "data", "Philia-App-AI")
     this.aiSection = resolveAISectionConfig(opts.aiConfig)
+    this.getImplContexts = opts.getImplContexts ?? (() => [])
+    this.fetchImpl = opts.fetchImpl
     this.sqlite = new AiSqliteDb(this.dataDir)
     this.memories = new ScopedMemoryStore(this.sqlite)
     this.knowledge = new KnowledgeRagStore(this.sqlite)
@@ -131,7 +173,10 @@ export class AiRuntime {
     this.mediaCache = new MediaCache(this.sqlite, this.dataDir)
     this.artifacts = new ArtifactStore(this.sqlite, this.dataDir)
     this.skills = new SkillStore(this.sqlite)
-    this.delegates = new DomainDelegateManager(this.sqlite, opts.getImplContexts ?? (() => []))
+    this.delegates = new DomainDelegateManager(this.sqlite, this.getImplContexts, {
+      allowLocalhost: () => this.aiSection.groupTrigger.allowLocalhostEndpoints,
+      fetchImpl: opts.fetchImpl,
+    })
     this.mcpStdio = new McpStdioPool()
     this.mcpHttp = new McpStreamableHttpClient({
       allowLocalhost: () => this.aiSection.groupTrigger.allowLocalhostEndpoints,
@@ -155,6 +200,27 @@ export class AiRuntime {
     this.commitSlot = new GroupCommitSlot()
     this.loopBreaker = new GroupLoopBreaker(this.aiSection.groupTrigger.botLoopMaxExchangesPerMin)
     this.willingnessGate = new AmbientWillingnessGate(this.gateway)
+    this.reminders = new ReminderScheduler(this.sqlite, {
+      isGroupMuted: gid => this.loopBreaker.isMuted(gid),
+      dispatcher: async (rec, delayed) => {
+        const ctx = this.getImplContexts()[0]
+        if (!ctx?.api?.sendMsg) return
+        const prefix = delayed ? "⏰ [补发定时提醒] " : "⏰ [定时提醒] "
+        const data =
+          rec.scene === "group"
+            ? [
+                { type: "mention" as const, data: "user" as const, id: rec.creatorId },
+                { type: "text" as const, data: ` ${prefix}${rec.message}` },
+              ]
+            : [{ type: "text" as const, data: `${prefix}${rec.message}` }]
+        await ctx.api.sendMsg({
+          scene: rec.scene === "group" ? "group" : "user",
+          id: rec.targetId,
+          data,
+        })
+      },
+    })
+    this.reminders.recoverAndRearm()
     this.ensureDefaultPersona()
   }
 
@@ -173,6 +239,107 @@ export class AiRuntime {
 
   getSectionConfig(): AISectionConfig {
     return this.aiSection
+  }
+
+  loadBuiltinConfigRaw(): BuiltinCapabilitiesConfig {
+    const raw = this.sqlite.getMeta("builtin_config")
+    if (!raw) return normalizeBuiltinConfig(DEFAULT_BUILTIN_CONFIG)
+    try {
+      const parsed = JSON.parse(raw) as Partial<BuiltinCapabilitiesConfig>
+      return normalizeBuiltinConfig(parsed)
+    } catch {
+      return normalizeBuiltinConfig(DEFAULT_BUILTIN_CONFIG)
+    }
+  }
+
+  getBuiltinConfigMasked(): MaskedBuiltinCapabilitiesConfig {
+    const cfg = this.loadBuiltinConfigRaw()
+    const { apiKey, ...restWeb } = cfg.webSearch
+    return {
+      ...cfg,
+      webSearch: {
+        ...restWeb,
+        ...maskSecret(apiKey),
+      },
+    }
+  }
+
+  saveBuiltinConfig(
+    next: Partial<BuiltinCapabilitiesConfig> & {
+      webSearch?: Partial<BuiltinCapabilitiesConfig["webSearch"]>
+    },
+  ): MaskedBuiltinCapabilitiesConfig {
+    const current = this.loadBuiltinConfigRaw()
+    let resolvedSearchKey = current.webSearch.apiKey
+    if (next.webSearch && typeof next.webSearch.apiKey === "string") {
+      if (next.webSearch.apiKey === "") {
+        resolvedSearchKey = undefined
+      } else if (!isRedactedPlaceholder(next.webSearch.apiKey)) {
+        resolvedSearchKey = next.webSearch.apiKey.trim()
+      }
+    }
+
+    const merged = normalizeBuiltinConfig({
+      tools: {
+        ...current.tools,
+        ...(next.tools ?? {}),
+      },
+      webSearch: {
+        ...current.webSearch,
+        ...(next.webSearch ?? {}),
+        apiKey: resolvedSearchKey,
+      },
+      imageRoute:
+        next.imageRoute === null
+          ? undefined
+          : next.imageRoute !== undefined
+            ? next.imageRoute
+            : current.imageRoute,
+      ttsRoute:
+        next.ttsRoute === null
+          ? undefined
+          : next.ttsRoute !== undefined
+            ? next.ttsRoute
+            : current.ttsRoute,
+    })
+    this.sqlite.setMeta("builtin_config", JSON.stringify(merged))
+    return this.getBuiltinConfigMasked()
+  }
+
+  listPresets(): Array<BuiltinPresetItem & { installed: boolean }> {
+    const existingDelegates = new Set(this.delegates.list().map(d => d.id))
+    const existingSkills = new Set(this.skills.list().map(s => s.id))
+    return BUILTIN_PRESETS.map(p => ({
+      ...p,
+      installed:
+        p.kind === "delegate" && p.delegatePayload
+          ? existingDelegates.has(p.delegatePayload.id)
+          : p.kind === "skill" && p.skillPayload
+            ? existingSkills.has(p.skillPayload.id)
+            : false,
+    }))
+  }
+
+  applyPreset(presetId: string): {
+    ok: boolean
+    presetId: string
+    kind?: "delegate" | "skill"
+    targetId?: string
+    error?: string
+  } {
+    const found = BUILTIN_PRESETS.find(p => p.id === presetId)
+    if (!found) {
+      return { ok: false, presetId, error: "PRESET_NOT_FOUND" }
+    }
+    if (found.kind === "delegate" && found.delegatePayload) {
+      const dlg = this.delegates.upsert(found.delegatePayload)
+      return { ok: true, presetId, kind: "delegate", targetId: dlg.id }
+    }
+    if (found.kind === "skill" && found.skillPayload) {
+      const skl = this.skills.upsert(found.skillPayload)
+      return { ok: true, presetId, kind: "skill", targetId: skl.id }
+    }
+    return { ok: false, presetId, error: "INVALID_PRESET_PAYLOAD" }
   }
 
   listProvidersRaw(): ProviderConfig[] {
@@ -645,6 +812,7 @@ export class AiRuntime {
     const providers = this.listProvidersMasked()
     const gatewayCounts = this.gateway.getActiveCounts()
     const pendingApprovals = this.security.listApprovals({ status: "pending" }).length
+    const builtinCfg = this.loadBuiltinConfigRaw()
     return {
       providersCount: providers.length,
       enabledProvidersCount: providers.filter(p => p.enabled).length,
@@ -661,15 +829,335 @@ export class AiRuntime {
       stickersCount: this.stickers.list().length,
       artifactsCount: this.artifacts.count(),
       pendingApprovalsCount: pendingApprovals,
+      pendingRemindersCount: this.reminders.countPending(),
+      enabledBuiltinsCount: listEnabledBuiltinCapabilityViews(builtinCfg).length,
       routing: this.loadSavedRouting(),
     }
+  }
+
+  private resolveStickerBuffer(urlOrPath: string): Buffer | undefined {
+    const trimmed = urlOrPath.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith("base64://") || trimmed.startsWith("data:")) {
+      return decodeWireBinary(trimmed, 8 * 1024 * 1024)
+    }
+    return undefined
+  }
+
+  private async executeBuiltinCapability(
+    capId: string,
+    callArgs: Record<string, unknown>,
+    effectiveCtx: ExecutionSecurityContext,
+    scopeKey: string,
+    turnBag?: TurnMediaBag,
+  ): Promise<{ output: string; becameTainted?: boolean; toolMedia?: MediaAttachment[] }> {
+    const builtinCfg = this.loadBuiltinConfigRaw()
+    const enabledViews = listEnabledBuiltinCapabilityViews(builtinCfg)
+    const meta = enabledViews.find(v => v.id === capId)
+    if (!meta) {
+      return {
+        output: JSON.stringify({
+          ok: false,
+          error: `BUILTIN_DISABLED_OR_NOT_FOUND: ${capId}`,
+        }),
+      }
+    }
+
+    const builtinGateCtx: ExecutionSecurityContext = {
+      ...effectiveCtx,
+      tainted: Boolean(turnBag?.toolTainted),
+    }
+    const gate = this.security.evaluateExecution(builtinGateCtx, {
+      capabilityId: capId,
+      args: callArgs,
+      requiredRole: meta.requiredRole,
+      sideEffects: meta.sideEffects,
+      requiresApproval: meta.requiresApproval,
+    })
+    if (gate.status !== "allow") {
+      return {
+        output: JSON.stringify({ ok: false, status: gate.status, message: gate.message }),
+      }
+    }
+
+    const allowLocal = this.aiSection.groupTrigger.allowLocalhostEndpoints
+
+    if (capId === "builtin.time_and_calc") {
+      const res = executeTimeAndCalc(callArgs)
+      return { output: JSON.stringify(res) }
+    }
+
+    if (capId === "builtin.web_search") {
+      const query = String(callArgs.query ?? "").trim()
+      if (!query) {
+        return { output: JSON.stringify({ ok: false, error: "EMPTY_SEARCH_QUERY" }) }
+      }
+      const maxResults =
+        typeof callArgs.max_results === "number"
+          ? Math.max(1, Math.min(10, Math.trunc(callArgs.max_results)))
+          : builtinCfg.webSearch.maxResults
+      try {
+        const searchOut = await runBuiltinWebSearch(
+          query,
+          { ...builtinCfg.webSearch, maxResults },
+          { allowLocalhost: allowLocal, fetchImpl: this.fetchImpl },
+        )
+        return {
+          output: JSON.stringify({
+            ok: true,
+            provider: searchOut.provider,
+            fallbackUsed: searchOut.fallbackUsed,
+            results: searchOut.results,
+          }),
+          becameTainted: true,
+        }
+      } catch (err) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        }
+      }
+    }
+
+    if (capId === "builtin.web_fetch") {
+      const url = String(callArgs.url ?? "").trim()
+      if (!url) {
+        return { output: JSON.stringify({ ok: false, error: "EMPTY_URL" }) }
+      }
+      try {
+        const fetched = await fetchTextWithCap(url, {
+          maxBytes: 524_288,
+          timeoutMs: 12_000,
+          maxRedirects: 3,
+          allowLocalhost: allowLocal,
+          fetchImpl: this.fetchImpl,
+        })
+        const isHtml = /html|xhtml/i.test(fetched.contentType)
+        const extracted = isHtml
+          ? extractReadableMarkdown(fetched.text, fetched.finalUrl)
+          : { title: "", markdown: fetched.text.trim() }
+        const formatted = JSON.stringify({
+          ok: true,
+          url: fetched.finalUrl,
+          title: extracted.title,
+          truncatedAtByteCap: fetched.truncated,
+          content: extracted.markdown,
+        })
+        const offloaded = this.artifacts.offloadIfLarge({
+          scope: scopeKey,
+          toolName: capId,
+          output: formatted,
+          thresholdChars: this.aiSection.groupTrigger.artifactOffloadThresholdChars,
+        })
+        return {
+          output: offloaded.contextText,
+          becameTainted: true,
+        }
+      } catch (err) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        }
+      }
+    }
+
+    if (capId === "builtin.schedule_reminder") {
+      const action = String(callArgs.action ?? "list").trim()
+      const targetId =
+        effectiveCtx.scene === "group" && effectiveCtx.groupId
+          ? effectiveCtx.groupId
+          : effectiveCtx.userId
+      if (action === "list") {
+        const list = this.reminders.list({ scope: scopeKey, status: "pending", limit: 20 })
+        return {
+          output: JSON.stringify({
+            ok: true,
+            reminders: list,
+          }),
+        }
+      }
+      if (action === "cancel") {
+        const rmdId = String(callArgs.reminder_id ?? "").trim()
+        const cancelled = this.reminders.cancel(rmdId, {
+          callerId: effectiveCtx.userId,
+          isAdmin: roleRank(effectiveCtx.callerRole) >= roleRank("admin"),
+        })
+        return { output: JSON.stringify(cancelled) }
+      }
+      if (action === "create") {
+        const now = Date.now()
+        const delaySec =
+          typeof callArgs.delay_seconds === "number" ? callArgs.delay_seconds : undefined
+        const fireAtMs =
+          typeof callArgs.fire_at_ms === "number"
+            ? callArgs.fire_at_ms
+            : delaySec !== undefined
+              ? now + Math.round(delaySec * 1000)
+              : Number.NaN
+        try {
+          const created = this.reminders.create({
+            scene: effectiveCtx.scene,
+            targetId,
+            creatorId: effectiveCtx.userId,
+            message: String(callArgs.message ?? ""),
+            fireAt: fireAtMs,
+            now,
+          })
+          return {
+            output: JSON.stringify({
+              ok: true,
+              reminder: created,
+            }),
+          }
+        } catch (err) {
+          return {
+            output: JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          }
+        }
+      }
+      return { output: JSON.stringify({ ok: false, error: `UNKNOWN_REMINDER_ACTION: ${action}` }) }
+    }
+
+    if (capId === "builtin.send_sticker") {
+      if (turnBag?.stickerSent) {
+        return {
+          output: JSON.stringify({ ok: false, error: "STICKER_LIMIT_PER_TURN_REACHED" }),
+        }
+      }
+      const query = String(callArgs.query ?? "").trim()
+      const matched = this.stickers.selectMatching({
+        query,
+        scene: effectiveCtx.scene,
+        groupId: effectiveCtx.groupId,
+      })
+      if (!matched) {
+        return { output: JSON.stringify({ ok: false, error: "NO_MATCHING_STICKER" }) }
+      }
+      let att = this.mediaCache.toAttachment(matched.sha256)
+      if (!att && matched.urlOrPath) {
+        const inlineBuf = this.resolveStickerBuffer(matched.urlOrPath)
+        if (inlineBuf) {
+          const info = inspectRasterImage(inlineBuf)
+          if (info) {
+            const cached = this.mediaCache.ingestBuffer(inlineBuf, info.mimeType)
+            att = this.mediaCache.toAttachment(cached.sha256)
+          }
+        } else if (/^https?:\/\//i.test(matched.urlOrPath)) {
+          try {
+            const cached = await this.mediaCache.ingestSource(matched.urlOrPath, {
+              allowLocalhost: allowLocal,
+              fetchImpl: this.fetchImpl,
+            })
+            att = this.mediaCache.toAttachment(cached.sha256)
+          } catch {}
+        }
+      }
+      if (!att) {
+        return { output: JSON.stringify({ ok: false, error: "STICKER_MEDIA_UNAVAILABLE" }) }
+      }
+      if (turnBag) {
+        turnBag.stickerSent = true
+        turnBag.outboundImages.push({
+          name: `${matched.name || "sticker"}.png`,
+          mimeType: att.mimeType,
+          base64Data: att.base64Data,
+          summary: matched.description || matched.name,
+        })
+      }
+      return {
+        output: JSON.stringify({
+          ok: true,
+          stickerId: matched.id,
+          name: matched.name,
+          tags: matched.tags,
+        }),
+      }
+    }
+
+    if (capId === "builtin.generate_image") {
+      if (turnBag && turnBag.imageGenCount >= 1) {
+        return {
+          output: JSON.stringify({ ok: false, error: "IMAGE_GEN_LIMIT_PER_TURN_REACHED" }),
+        }
+      }
+      const prompt = String(callArgs.prompt ?? "").trim()
+      if (!prompt) {
+        return { output: JSON.stringify({ ok: false, error: "EMPTY_IMAGE_PROMPT" }) }
+      }
+      const route = builtinCfg.imageRoute
+      const provider = route
+        ? this.listProvidersRaw().find(p => p.id === route.providerId && p.enabled)
+        : undefined
+      if (!route || !provider) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: "IMAGE_ROUTE_PROVIDER_NOT_CONFIGURED",
+          }),
+        }
+      }
+      try {
+        const gen = await generateImageViaProvider(provider, route, prompt, {
+          allowLocalhost: allowLocal,
+          fetchImpl: this.fetchImpl,
+        })
+        const cached = this.mediaCache.ingestBuffer(gen.buffer, gen.mimeType)
+        const ext =
+          gen.mimeType === "image/jpeg" ? "jpg" : gen.mimeType === "image/webp" ? "webp" : "png"
+        const filename = `generated-${cached.sha256.slice(0, 10)}.${ext}`
+        const art = this.artifacts.storeBinary({
+          scope: scopeKey,
+          toolName: capId,
+          kind: "generated_image",
+          filename,
+          mimeType: gen.mimeType,
+          data: gen.buffer,
+          summary: `生图产物：${prompt.slice(0, 120)}`,
+        })
+        if (turnBag) {
+          turnBag.imageGenCount++
+          turnBag.outboundImages.push({
+            name: filename,
+            mimeType: gen.mimeType,
+            base64Data: gen.buffer.toString("base64"),
+            summary: gen.revisedPrompt || prompt.slice(0, 80),
+          })
+        }
+        return {
+          output: JSON.stringify({
+            ok: true,
+            artifactId: art.id,
+            mimeType: gen.mimeType,
+            revisedPrompt: gen.revisedPrompt,
+            deliveredToChat: true,
+          }),
+        }
+      } catch (err) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        }
+      }
+    }
+
+    return { output: JSON.stringify({ ok: false, error: `UNKNOWN_BUILTIN_CAPABILITY: ${capId}` }) }
   }
 
   private async executeMetaTool(
     toolName: string,
     args: Record<string, unknown>,
     secCtx: ExecutionSecurityContext,
-  ): Promise<{ output: string; becameTainted?: boolean }> {
+    turnBag?: TurnMediaBag,
+  ): Promise<{ output: string; becameTainted?: boolean; toolMedia?: MediaAttachment[] }> {
     const scopeKey =
       secCtx.scene === "group" && secCtx.groupId
         ? `group:${secCtx.groupId}`
@@ -687,6 +1175,22 @@ export class AiRuntime {
       const domainFilter = String(args.domain ?? "")
         .trim()
         .toLowerCase()
+      const builtinViews = listEnabledBuiltinCapabilityViews(this.loadBuiltinConfigRaw()).filter(
+        c => {
+          if (!this.security.canDiscover(secCtx, { id: c.id, requiredRole: c.requiredRole })) {
+            return false
+          }
+          if (
+            domainFilter &&
+            !`${c.id} ${c.title} ${c.description}`.toLowerCase().includes(domainFilter)
+          ) {
+            return false
+          }
+          if (q && !`${c.id} ${c.title} ${c.description}`.toLowerCase().includes(q)) return false
+          return true
+        },
+      )
+
       const peerCaps = await this.delegates.discoverLivePeerCapabilities()
       const visiblePeers = peerCaps.filter(c => {
         if (!this.security.canDiscover(secCtx, { id: c.id, requiredRole: c.requiredRole })) {
@@ -718,6 +1222,8 @@ export class AiRuntime {
           mode: d.mode,
           description: d.description,
           requiredRole: d.requiredRole,
+          forwardCapturedImages: d.forwardCapturedImages,
+          injectCapturedImagesToVision: d.injectCapturedImagesToVision,
         }))
 
       const visibleMcp: Array<Record<string, unknown>> = []
@@ -740,7 +1246,8 @@ export class AiRuntime {
 
       return {
         output: JSON.stringify({
-          peer_capabilities: visiblePeers,
+          builtin_capabilities: builtinViews,
+          peer_capabilities: [...builtinViews, ...visiblePeers],
           domain_delegates: visibleDelegates,
           mcp_tools: visibleMcp,
         }),
@@ -757,6 +1264,10 @@ export class AiRuntime {
       const effectiveCtx: ExecutionSecurityContext = {
         ...secCtx,
         ...(approvalId ? { approvedId: approvalId } : {}),
+      }
+
+      if (capId.startsWith("builtin.")) {
+        return this.executeBuiltinCapability(capId, callArgs, effectiveCtx, scopeKey, turnBag)
       }
 
       if (capId.startsWith("delegate:")) {
@@ -780,13 +1291,58 @@ export class AiRuntime {
 
         if (dlg.mode === "sandbox_capture") {
           const captured = await this.delegates.invokeSandboxDelegate(dlg, callArgs, effectiveCtx)
+          const toolMedia: MediaAttachment[] = []
+          const artifactIds: string[] = []
+
+          for (const item of captured.capturedMedia) {
+            this.mediaCache.ingestBuffer(item.data, item.mimeType)
+            const art = this.artifacts.storeBinary({
+              scope: scopeKey,
+              toolName: capId,
+              kind: "captured_panel",
+              filename: item.name,
+              mimeType: item.mimeType,
+              data: item.data,
+              summary: `沙箱捕获图片 (${dlg.appKey}): ${item.name}`,
+            })
+            artifactIds.push(art.id)
+            const base64Data = item.data.toString("base64")
+            if (dlg.injectCapturedImagesToVision) {
+              toolMedia.push({
+                sha256: item.sha256,
+                mimeType: item.mimeType,
+                base64Data,
+              })
+            }
+            if (dlg.forwardCapturedImages && turnBag) {
+              turnBag.outboundImages.push({
+                name: item.name,
+                mimeType: item.mimeType,
+                base64Data,
+                summary: item.summary || `${dlg.domain}面板`,
+              })
+            }
+          }
+
           this.recordTrace({
             sessionId: secCtx.sessionId,
             scene: scopeKey,
             stage: "delegate",
-            summary: `沙箱委派 ${dlg.domain} (${dlg.appKey}): ${captured.output.slice(0, 120)}`,
+            summary: `沙箱委派 ${dlg.domain} (${dlg.appKey}): 捕获图片 ${captured.capturedMedia.length} 张 | ${captured.output.slice(0, 96)}`,
           })
-          return { output: JSON.stringify(captured) }
+
+          return {
+            output: JSON.stringify({
+              ok: captured.ok,
+              output: captured.output,
+              capturedImageCount: captured.capturedMedia.length,
+              artifactIds,
+              forwardedToChat: dlg.forwardCapturedImages && captured.capturedMedia.length > 0,
+              skippedReasons: captured.skippedReasons,
+              blockedApis: captured.blockedApis,
+            }),
+            ...(toolMedia.length > 0 ? { toolMedia } : {}),
+          }
         }
 
         const targetCap = String(callArgs.capability ?? dlg.allowedCapabilities[0] ?? "")
@@ -1058,6 +1614,12 @@ export class AiRuntime {
       enabledDelegates: policy?.enabledDelegates,
       enabledSkills: policy?.enabledSkills,
     }
+    const turnBag: TurnMediaBag = {
+      outboundImages: [],
+      stickerSent: false,
+      imageGenCount: 0,
+      toolTainted: false,
+    }
 
     let stickyProviderId: string | undefined
     let stickyModel: string | undefined
@@ -1121,9 +1683,10 @@ export class AiRuntime {
 
       for (const tc of res.toolCalls) {
         const toolStart = Date.now()
-        const execRes = await this.executeMetaTool(tc.name, tc.arguments, secCtx)
+        const execRes = await this.executeMetaTool(tc.name, tc.arguments, secCtx, turnBag)
         if (execRes.becameTainted) {
           secCtx.tainted = true
+          turnBag.toolTainted = true
         }
         this.recordTrace({
           sessionId: sessionKey,
@@ -1137,6 +1700,7 @@ export class AiRuntime {
           toolCallId: tc.id,
           toolName: tc.name,
           content: execRes.output,
+          ...(execRes.toolMedia?.length ? { media: execRes.toolMedia } : {}),
         })
       }
     }
@@ -1156,16 +1720,68 @@ export class AiRuntime {
     ].slice(-12)
     this.sessionHistories.set(sessionKey, nextHistory)
 
+    let voiceBubble: OutboundVoiceBubble | undefined
+    const builtinCfg = this.loadBuiltinConfigRaw()
+    if (
+      persona.voiceEnabled &&
+      builtinCfg.ttsRoute &&
+      turnBag.outboundImages.length === 0 &&
+      isEligibleForTtsVoice(finalReply)
+    ) {
+      const ttsProvider = this.listProvidersRaw().find(
+        p => p.id === builtinCfg.ttsRoute?.providerId && p.enabled,
+      )
+      if (ttsProvider) {
+        try {
+          const synth = await synthesizeTtsSpeechViaProvider(
+            ttsProvider,
+            builtinCfg.ttsRoute,
+            finalReply,
+            {
+              allowLocalhost: this.aiSection.groupTrigger.allowLocalhostEndpoints,
+              fetchImpl: this.fetchImpl,
+            },
+          )
+          voiceBubble = {
+            name: `voice-reply.${synth.ext}`,
+            base64Data: synth.buffer.toString("base64"),
+          }
+        } catch (err) {
+          this.recordTrace({
+            sessionId: sessionKey,
+            scene: sessionKey,
+            stage: "error",
+            summary: `TTS 语音合成降级为纯文本: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        }
+      }
+    }
+
     const delivery = planOutboundDelivery({
       text: finalReply,
       replyToMessageId: input.replyToMessageId,
+      outboundImages: turnBag.outboundImages,
+      voice: voiceBubble,
     })
+
+    if (delivery.mode === "rendered_card" && delivery.card) {
+      const art = this.artifacts.storeText({
+        scope: sessionKey,
+        toolName: "card_renderer",
+        kind: "svg_card",
+        filename: "structured-card.svg",
+        mimeType: "image/svg+xml",
+        content: delivery.card.svg,
+        summary: `结构化卡片归档 (${delivery.card.width}x${delivery.card.height})`,
+      })
+      delivery.card.artifactId = art.id
+    }
 
     this.recordTrace({
       sessionId: sessionKey,
       scene: sessionKey,
       stage: "reply",
-      summary: `生成投递计划 (${delivery.mode})，总耗时 ${Date.now() - startTs}ms`,
+      summary: `生成投递计划 (${delivery.mode}${turnBag.outboundImages.length ? `, +${turnBag.outboundImages.length}图` : ""}${voiceBubble ? ", +语音" : ""})，总耗时 ${Date.now() - startTs}ms`,
       durationMs: Date.now() - startTs,
     })
 
@@ -1183,6 +1799,7 @@ export class AiRuntime {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.reminders.close()
     this.debouncer.disposeAll()
     await this.mcpStdio.closeAll()
     this.sqlite.close()

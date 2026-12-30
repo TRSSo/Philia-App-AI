@@ -4,6 +4,7 @@ import type {
   AdapterCallOptions,
   FinishReason,
   LlmResponse,
+  MediaAttachment,
   ThinkingBlock,
   ToolCallItem,
 } from "../types.js"
@@ -39,7 +40,26 @@ export async function callOpenAiChatAdapter(opts: AdapterCallOptions): Promise<L
     { role: "system", content: request.systemPrompt },
   ]
 
+  let pendingToolMedia: MediaAttachment[] = []
+  const flushPendingToolMedia = () => {
+    if (pendingToolMedia.length === 0) return
+    const parts: Array<Record<string, unknown>> = [
+      { type: "text", text: "[系统附加上一步工具捕获的图像供视觉分析]" },
+    ]
+    for (const m of pendingToolMedia) {
+      parts.push({
+        type: "image_url",
+        image_url: { url: `data:${m.mimeType};base64,${m.base64Data}` },
+      })
+    }
+    messages.push({ role: "user", content: parts })
+    pendingToolMedia = []
+  }
+
   for (const msg of request.messages) {
+    if (msg.role !== "tool") {
+      flushPendingToolMedia()
+    }
     if (msg.role === "user") {
       if (msg.media && msg.media.length > 0) {
         const parts: Array<Record<string, unknown>> = [{ type: "text", text: msg.content }]
@@ -78,8 +98,12 @@ export async function callOpenAiChatAdapter(opts: AdapterCallOptions): Promise<L
         tool_call_id: msg.toolCallId ?? "call_0",
         content: msg.content,
       })
+      if (msg.media && msg.media.length > 0) {
+        pendingToolMedia.push(...msg.media)
+      }
     }
   }
+  flushPendingToolMedia()
 
   const body: Record<string, unknown> = {
     model,
@@ -196,7 +220,26 @@ export async function callOpenAiResponsesAdapter(opts: AdapterCallOptions): Prom
   const tools = request.tools?.length ? canonicalizeTools(request.tools) : []
 
   const input: Array<Record<string, unknown>> = []
+  let pendingToolMedia: MediaAttachment[] = []
+  const flushPendingToolMedia = () => {
+    if (pendingToolMedia.length === 0) return
+    const content: Array<Record<string, unknown>> = [
+      { type: "input_text", text: "[系统附加上一步工具捕获的图像供视觉分析]" },
+    ]
+    for (const m of pendingToolMedia) {
+      content.push({
+        type: "input_image",
+        image_url: `data:${m.mimeType};base64,${m.base64Data}`,
+      })
+    }
+    input.push({ role: "user", content })
+    pendingToolMedia = []
+  }
+
   for (const msg of request.messages) {
+    if (msg.role !== "tool") {
+      flushPendingToolMedia()
+    }
     if (msg.role === "user") {
       const content: Array<Record<string, unknown>> = [{ type: "input_text", text: msg.content }]
       for (const m of msg.media ?? []) {
@@ -235,8 +278,12 @@ export async function callOpenAiResponsesAdapter(opts: AdapterCallOptions): Prom
         call_id: msg.toolCallId ?? "call_0",
         output: msg.content,
       })
+      if (msg.media && msg.media.length > 0) {
+        pendingToolMedia.push(...msg.media)
+      }
     }
   }
+  flushPendingToolMedia()
 
   const body: Record<string, unknown> = {
     model,
