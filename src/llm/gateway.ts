@@ -5,6 +5,19 @@ import { callGeminiAdapter } from "./adapters/gemini.js"
 import { callOpenAiChatAdapter, callOpenAiResponsesAdapter } from "./adapters/openai.js"
 import type { AdapterCallOptions, LlmLane, LlmRequest, LlmResponse } from "./types.js"
 
+function hasToolMedia(req: LlmRequest): boolean {
+  return req.messages.some(m => m.role === "tool" && (m.media?.length ?? 0) > 0)
+}
+
+function stripToolMedia(req: LlmRequest): LlmRequest {
+  return {
+    ...req,
+    messages: req.messages.map(m =>
+      m.role === "tool" && m.media?.length ? { ...m, media: undefined } : m,
+    ),
+  }
+}
+
 class AsyncSemaphore {
   private active = 0
   private queue: Array<() => void> = []
@@ -159,6 +172,18 @@ export class LlmGateway {
     }
   }
 
+  private normalizeCompletion(res: LlmResponse): LlmResponse {
+    if (res.truncatedToolCall || (res.finishReason === "length" && res.toolCalls.length > 0)) {
+      return {
+        ...res,
+        toolCalls: [],
+        finishReason: "length",
+        truncatedToolCall: true,
+      }
+    }
+    return res
+  }
+
   async complete(req: LlmRequest): Promise<LlmResponse> {
     const lane: LlmLane = req.lane ?? (req.tier === "auxiliary" ? "background" : "interactive")
     const sem = lane === "background" ? this.backgroundSem : this.interactiveSem
@@ -188,29 +213,30 @@ export class LlmGateway {
 
       const errors: string[] = []
       for (const cand of ordered) {
+        const allowLocal = this.allowLocalhostGlobal || Boolean(cand.provider.allowLocalhost)
         try {
           const res = await this.dispatchAdapter({
             provider: cand.provider,
             model: cand.model,
             request: effectiveReq,
-            allowLocalhost: this.allowLocalhostGlobal || Boolean(cand.provider.allowLocalhost),
+            allowLocalhost: allowLocal,
             fetchImpl: this.fetchImpl,
           })
-
-          if (
-            res.truncatedToolCall ||
-            (res.finishReason === "length" && res.toolCalls.length > 0)
-          ) {
-            return {
-              ...res,
-              toolCalls: [],
-              finishReason: "length",
-              truncatedToolCall: true,
-            }
-          }
-          return res
+          return this.normalizeCompletion(res)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
+          if (!req.signal?.aborted && hasToolMedia(effectiveReq) && /_HTTP_400\b/.test(msg)) {
+            try {
+              const strippedRes = await this.dispatchAdapter({
+                provider: cand.provider,
+                model: cand.model,
+                request: stripToolMedia(effectiveReq),
+                allowLocalhost: allowLocal,
+                fetchImpl: this.fetchImpl,
+              })
+              return this.normalizeCompletion(strippedRes)
+            } catch {}
+          }
           errors.push(`${cand.provider.id}(${cand.model}): ${msg}`)
           if (!req.signal?.aborted) {
             this.cooldowns.set(cand.provider.id, {

@@ -2,6 +2,7 @@ import { createPlugin } from "philia/plugin"
 import type { Event, Message } from "philia/protocol/type"
 import type { MediaAttachment } from "../llm/types.js"
 import type { PlannedDelivery } from "../media/delivery.js"
+import { decodeWireBinary, sniffRasterImageMime } from "../media/sniff.js"
 import { type AiRuntime, getActiveAiRuntime } from "../runtime.js"
 
 function inspectMessage(
@@ -21,8 +22,8 @@ function inspectMessage(
       if (seg.data === "url" && seg.url) {
         imageUrls.push(seg.url)
       } else if (seg.data === "binary" && seg.binary) {
-        const b64 = Buffer.isBuffer(seg.binary) ? seg.binary.toString("base64") : seg.binary
-        imageUrls.push(b64.startsWith("base64://") ? b64 : `base64://${b64}`)
+        const buf = decodeWireBinary(seg.binary)
+        if (buf) imageUrls.push(`base64://${buf.toString("base64")}`)
       }
     }
   }
@@ -33,31 +34,59 @@ function inspectMessage(
   }
 }
 
-async function dispatchPlannedDelivery(
+export async function dispatchPlannedDelivery(
   ctx: { reply: (msg: Message.Message) => Promise<unknown>; self: { id: string; name: string } },
   delivery: PlannedDelivery,
 ): Promise<void> {
+  // 1. Send passthrough raster images (captured Yunzai/GsCore panels, generated images, stickers)
+  // Strictly verified as PNG/JPEG/GIF/WebP magic bytes and encoded as base64:// for universal OneBot/Milky/OICQ/QQBot compatibility!
+  for (const img of delivery.outboundImages ?? []) {
+    const rawBuf = Buffer.from(img.base64Data, "base64")
+    if (!sniffRasterImageMime(rawBuf)) continue
+    await ctx
+      .reply({
+        type: "image",
+        name: img.name || "image.png",
+        ...(img.summary ? { summary: img.summary } : {}),
+        data: "binary",
+        binary: `base64://${img.base64Data}`,
+      })
+      .catch(() => {})
+  }
+
   if (delivery.mode === "attachment" && delivery.attachment) {
     await ctx.reply({
       type: "file",
       name: delivery.attachment.filename,
       data: "binary",
-      binary: Buffer.from(delivery.attachment.dataBase64, "base64"),
+      binary: `base64://${delivery.attachment.dataBase64}`,
     })
     return
   }
 
+  // 2. Structured cards: NEVER send raw image/svg+xml as { type: "image" } (rejected by QQ/OneBot/Milky media servers).
+  // Emit native Philia Text segment with both Unicode box-table fallback (data) and native Markdown (markdown)!
   if (delivery.mode === "rendered_card" && delivery.card) {
-    try {
+    if (delivery.card.fallbackBoxText.length > 1400) {
       await ctx.reply({
-        type: "image",
-        name: "card.svg",
-        summary: delivery.card.summaryText,
-        data: "binary",
-        binary: Buffer.from(delivery.card.svg, "utf8"),
+        type: "forward",
+        data: "nodes",
+        title: "结构化结果",
+        nodes: [
+          {
+            user: { id: ctx.self.id, name: ctx.self.name },
+            message: delivery.card.fallbackBoxText,
+          },
+        ],
       })
-    } catch {
-      await ctx.reply([{ type: "text", data: delivery.card.summaryText }])
+    } else {
+      await ctx.reply([
+        {
+          type: "text",
+          data: delivery.card.fallbackBoxText,
+          markdown: delivery.card.rawMarkdown,
+        },
+      ])
     }
     return
   }
@@ -75,12 +104,31 @@ async function dispatchPlannedDelivery(
     return
   }
 
+  // 3. Optional TTS native voice bubble ({ type: "voice" } maps to native record bubble across Milky/OneBotv11/OICQ)
+  if (delivery.voice) {
+    try {
+      await ctx.reply({
+        type: "voice",
+        name: delivery.voice.name,
+        data: "binary",
+        binary: `base64://${delivery.voice.base64Data}`,
+      })
+      return
+    } catch {
+      // Automatic graceful fallback to plain text segments below
+    }
+  }
+
   for (const seg of delivery.segments ?? []) {
     const out: Message.MessageSegment[] = []
     if (seg.replyToMessageId) {
       out.push({ type: "reply", data: seg.replyToMessageId })
     }
-    out.push({ type: "text", data: seg.text })
+    out.push({
+      type: "text",
+      data: seg.text,
+      ...(seg.markdown ? { markdown: seg.markdown } : {}),
+    })
     await ctx.reply(out)
   }
 }
@@ -101,7 +149,7 @@ async function collectInboundMedia(rt: AiRuntime, sources: string[]): Promise<Me
 
 export const chatPlugin = new createPlugin(
   "ai-chat",
-  "多模型智能对话、防抖合并、意愿门控与四模式出站投递",
+  "多模型智能对话、防抖合并、意愿门控与多模态出站投递",
   100,
 ).event({ type: "message" }, async ctx => {
   const rt = getActiveAiRuntime()

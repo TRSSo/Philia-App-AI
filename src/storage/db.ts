@@ -71,6 +71,8 @@ export class AiSqliteDb {
         required_role TEXT NOT NULL DEFAULT 'member',
         enabled INTEGER NOT NULL DEFAULT 1,
         timeout_ms INTEGER NOT NULL DEFAULT 25000,
+        forward_captured_images INTEGER NOT NULL DEFAULT 1,
+        inject_captured_images INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL
       );
 
@@ -225,6 +227,20 @@ export class AiSqliteDb {
         resolved_at INTEGER
       );
 
+      CREATE TABLE IF NOT EXISTS reminders (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        scene TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        creator_id TEXT NOT NULL,
+        message TEXT NOT NULL,
+        fire_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_reminders_pending_fire ON reminders(status, fire_at);
+      CREATE INDEX IF NOT EXISTS idx_reminders_creator ON reminders(creator_id, status);
+
       CREATE TABLE IF NOT EXISTS traces (
         id TEXT PRIMARY KEY,
         ts INTEGER NOT NULL,
@@ -239,7 +255,21 @@ export class AiSqliteDb {
         payload_json TEXT
       );
     `)
-    this.setMetaIfAbsent("schema_version", "1")
+
+    const dlgCols = this.db.prepare("PRAGMA table_info(delegates)").all() as Array<{ name: string }>
+    const colNames = new Set(dlgCols.map(c => c.name))
+    if (!colNames.has("forward_captured_images")) {
+      this.db.exec(
+        "ALTER TABLE delegates ADD COLUMN forward_captured_images INTEGER NOT NULL DEFAULT 1",
+      )
+    }
+    if (!colNames.has("inject_captured_images")) {
+      this.db.exec(
+        "ALTER TABLE delegates ADD COLUMN inject_captured_images INTEGER NOT NULL DEFAULT 1",
+      )
+    }
+
+    this.setMetaIfAbsent("schema_version", "2")
   }
 
   getMeta(key: string): string | undefined {

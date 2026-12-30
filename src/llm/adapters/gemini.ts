@@ -16,8 +16,10 @@ export async function callGeminiAdapter(opts: AdapterCallOptions): Promise<LlmRe
   const tools = request.tools?.length ? canonicalizeTools(request.tools) : []
 
   const contents: Array<Record<string, unknown>> = []
+  let lastTurnWasTool = false
   for (const msg of request.messages) {
     if (msg.role === "user") {
+      lastTurnWasTool = false
       const parts: Array<Record<string, unknown>> = [{ text: msg.content }]
       for (const m of msg.media ?? []) {
         parts.push({
@@ -29,6 +31,7 @@ export async function callGeminiAdapter(opts: AdapterCallOptions): Promise<LlmRe
       }
       contents.push({ role: "user", parts })
     } else if (msg.role === "assistant") {
+      lastTurnWasTool = false
       const parts: Array<Record<string, unknown>> = []
       if (msg.thinking?.text) {
         parts.push({
@@ -65,25 +68,31 @@ export async function callGeminiAdapter(opts: AdapterCallOptions): Promise<LlmRe
       } catch {
         responseObj = { output: msg.content }
       }
-      const fnPart = {
-        functionResponse: {
-          name: msg.toolName || "tool",
-          response: responseObj,
+      const newParts: Array<Record<string, unknown>> = [
+        {
+          functionResponse: {
+            name: msg.toolName || "tool",
+            response: responseObj,
+          },
         },
+      ]
+      for (const m of msg.media ?? []) {
+        newParts.push({
+          inlineData: {
+            mimeType: m.mimeType,
+            data: m.base64Data,
+          },
+        })
       }
       const prev = contents[contents.length - 1]
-      if (
-        prev &&
-        prev.role === "user" &&
-        Array.isArray(prev.parts) &&
-        prev.parts.every((p: any) => p && typeof p === "object" && "functionResponse" in p)
-      ) {
-        ;(prev.parts as Array<Record<string, unknown>>).push(fnPart)
+      if (lastTurnWasTool && prev && prev.role === "user" && Array.isArray(prev.parts)) {
+        ;(prev.parts as Array<Record<string, unknown>>).push(...newParts)
       } else {
         contents.push({
           role: "user",
-          parts: [fnPart],
+          parts: newParts,
         })
+        lastTurnWasTool = true
       }
     }
   }
