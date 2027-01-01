@@ -38,7 +38,10 @@ test("Zero-eval math & time/radix builtin handles expressions, timezone formatti
   assert.equal(evaluateSafeMathExpression("max(3, 19, min(42, 27))"), 27)
   assert.throws(() => evaluateSafeMathExpression("10 / 0"), /CALC_DIV_ZERO/)
   assert.throws(() => evaluateSafeMathExpression("2 ^ 5000"), /CALC_EXPONENT_OVERFLOW/)
-  assert.throws(() => evaluateSafeMathExpression("(".repeat(40) + "1" + ")".repeat(40)), /CALC_MAX_DEPTH/)
+  assert.throws(
+    () => evaluateSafeMathExpression("(".repeat(40) + "1" + ")".repeat(40)),
+    /CALC_MAX_DEPTH/,
+  )
 
   const nowRes = executeTimeAndCalc({ operation: "now", timezone: "Asia/Shanghai" })
   assert.equal(nowRes.ok, true)
@@ -95,7 +98,10 @@ test("Streaming web_fetch enforces 512KiB cap & redirect SSRF check, and zero-ke
     assert.equal(extracted.markdown.includes("alert("), false)
     assert.match(extracted.markdown, /# 核心章节/)
     assert.match(extracted.markdown, /const x = 42;/)
-    assert.match(extracted.markdown, new RegExp(`\\[入门指南\\]\\(http://127\\.0\\.0\\.1:${port}/docs/intro\\)`))
+    assert.match(
+      extracted.markdown,
+      new RegExp(`\\[入门指南\\]\\(http://127\\.0\\.0\\.1:${port}/docs/intro\\)`),
+    )
 
     await assert.rejects(
       () =>
@@ -164,7 +170,11 @@ test("ReminderScheduler prevents >24.8-day 32-bit timer overflow misfire, enforc
       now,
     })
     await sleep(40)
-    assert.equal(dispatched.length, 0, "40-day reminder must NOT misfire immediately from 32-bit overflow")
+    assert.equal(
+      dispatched.length,
+      0,
+      "40-day reminder must NOT misfire immediately from 32-bit overflow",
+    )
     assert.equal(scheduler.getById(farReminder.id)?.status, "pending")
 
     const dueReminder = scheduler.create({
@@ -270,7 +280,9 @@ test("All 4 LLM adapters serialize multimodal tool-result images per wire spec a
     fetchImpl: async (_url, init) => {
       capturedRespBody = JSON.parse(String(init.body))
       return new Response(
-        JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] }),
+        JSON.stringify({
+          output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+        }),
         { status: 200 },
       )
     },
@@ -386,7 +398,11 @@ test("All 4 LLM adapters serialize multimodal tool-result images per wire spec a
   })
   assert.equal(callAttempts, 2)
   assert.equal(fallbackRes.text, "已降级纯文本解读")
-  assert.equal(gw.getCooldown("text_only_prv"), undefined, "provider is NOT penalized with cooldown")
+  assert.equal(
+    gw.getCooldown("text_only_prv"),
+    undefined,
+    "provider is NOT penalized with cooldown",
+  )
 })
 
 test("E2E TTYImpl multimodal sandbox.capture blocks LFI path, injects raster panel into vision loop, forwards original PNG, synthesizes TTS/image-gen & presets over Manager Socket v1", async () => {
@@ -647,11 +663,7 @@ test("E2E TTYImpl multimodal sandbox.capture blocks LFI path, injects raster pan
     },
   })
 
-  const mgrClient = new Socket.Client(
-    makeLogger("MME2EMgr", "error"),
-    {},
-    { reconnect: false },
-  )
+  const mgrClient = new Socket.Client(makeLogger("MME2EMgr", "error"), {}, { reconnect: false })
 
   try {
     await impl.start()
@@ -721,8 +733,16 @@ test("E2E TTYImpl multimodal sandbox.capture blocks LFI path, injects raster pan
       userRole: "member",
       userText: "帮我看看纳西妲的面板还有哪里需要提升",
     })
-    assert.equal(visionSawImage, true, "captured PNG panel was re-injected into step-2 vision input")
-    assert.equal(panelTurn.delivery?.outboundImages?.length, 1, "only valid PNG forwarded; LFI path rejected")
+    assert.equal(
+      visionSawImage,
+      true,
+      "captured PNG panel was re-injected into step-2 vision input",
+    )
+    assert.equal(
+      panelTurn.delivery?.outboundImages?.length,
+      1,
+      "only valid PNG forwarded; LFI path rejected",
+    )
     assert.equal(panelTurn.delivery?.mode, "rendered_card")
     assert.ok(panelTurn.delivery?.card?.artifactId, "SVG card archived in ArtifactStore for WebUI")
 
@@ -758,7 +778,11 @@ test("E2E TTYImpl multimodal sandbox.capture blocks LFI path, injects raster pan
       userName: "旅行者",
       userText: "画一张星穹列车穿过星云",
     })
-    assert.equal(imageGenSawNoResponseFormat, true, "modern GPT-Image omits deprecated response_format by default")
+    assert.equal(
+      imageGenSawNoResponseFormat,
+      true,
+      "modern GPT-Image omits deprecated response_format by default",
+    )
     assert.equal(imgTurn.delivery?.outboundImages?.length, 1)
 
     // Turn 3: Persona voiceEnabled = true -> native { type: "voice" } bubble

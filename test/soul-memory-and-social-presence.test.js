@@ -28,10 +28,6 @@ import {
   UserProfileStore,
 } from "../lib/index.js"
 
-const TINY_PNG_A = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-  "base64",
-)
 
 test("PersonaSoul templates compile deterministic KV-cache-stable prompts, support group/user/global bindings, and preserve partial groupPolicies", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "philia-ai-soul-"))
@@ -155,8 +151,14 @@ test("ScopedMemory zero-hit returns empty, slotKey supersedes stale facts, TTL e
     const cityHits = memories.search({ scene: "private", userId: "u_alice" }, "居住 搬到 工作", {
       now: 2_001_000,
     })
-    assert.equal(cityHits.some(m => m.id === oldCity.id), false)
-    assert.equal(cityHits.some(m => m.id === newCity.id), true)
+    assert.equal(
+      cityHits.some(m => m.id === oldCity.id),
+      false,
+    )
+    assert.equal(
+      cityHits.some(m => m.id === newCity.id),
+      true,
+    )
 
     // TTL expiry
     memories.ingest({
@@ -293,9 +295,9 @@ test("ScopedMemory zero-hit returns empty, slotKey supersedes stale facts, TTL e
     assert.equal(flushed.extractedCount, 2)
     assert.equal(flushed.profileUpdated, true)
 
-    const bobMems = memories.list({ scope: "user_in_group:g_1:u_alice" }).filter(
-      m => m.subjectUserId === "u_bob" || m.content.includes("香菜拿铁"),
-    )
+    const bobMems = memories
+      .list({ scope: "user_in_group:g_1:u_alice" })
+      .filter(m => m.subjectUserId === "u_bob" || m.content.includes("香菜拿铁"))
     assert.equal(bobMems.length, 0, "cross-user spoofed memory must be dropped server-side")
 
     const aliceProfile = profiles.get("user_in_group:g_1:u_alice", "u_alice")
@@ -338,17 +340,15 @@ test("Relationship hysteresis, daily gain/loss cap, lazy inactivity decay, BotMo
     assert.equal(capped.customNickname.includes("system"), false)
 
     // Lazy decay after 17 days idle (10 days past 7-day grace * 0.5 = -5.0 -> 25.0)
-    const afterIdle = rels.getOrDefault(
-      "group:g_1",
-      "u_1",
-      "Alice",
-      baseTs + 17 * 86_400_000,
-    )
+    const afterIdle = rels.getOrDefault("group:g_1", "u_1", "Alice", baseTs + 17 * 86_400_000)
     assert.equal(afterIdle.affinity, 25.0)
 
     // 2. BotMoodEngine + seriousOverride ("骨在神先")
     assert.equal(detectSeriousTurnOverride("哈哈今天午饭吃啥"), false)
-    assert.equal(detectSeriousTurnOverride("帮我看看这段报错 TypeError: Cannot read properties"), true)
+    assert.equal(
+      detectSeriousTurnOverride("帮我看看这段报错 TypeError: Cannot read properties"),
+      true,
+    )
     const moodEngine = new BotMoodEngine(sqlite)
     const focusedMood = moodEngine.transitionOnTurn({
       scope: "group:g_1",
@@ -378,14 +378,21 @@ test("Relationship hysteresis, daily gain/loss cap, lazy inactivity decay, BotMo
           ambientCalls++
           return new Response(
             JSON.stringify({
-              choices: [{ finish_reason: "stop", message: { content: '{"reply":true,"score":0.86}' } }],
+              choices: [
+                { finish_reason: "stop", message: { content: '{"reply":true,"score":0.86}' } },
+              ],
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           )
         }
         return new Response(
           JSON.stringify({
-            choices: [{ finish_reason: "stop", message: { content: "折叠后的历史摘要：Alice与Bob确认了部署时间。" } }],
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { content: "折叠后的历史摘要：Alice与Bob确认了部署时间。" },
+              },
+            ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         )
@@ -393,7 +400,12 @@ test("Relationship hysteresis, daily gain/loss cap, lazy inactivity decay, BotMo
     })
 
     const outboundIds = new OutboundMessageIdLru()
-    outboundIds.record({ messageId: "bot_msg_99", groupId: "g_1", preview: "上一条回复", timestamp: baseTs })
+    outboundIds.record({
+      messageId: "bot_msg_99",
+      groupId: "g_1",
+      preview: "上一条回复",
+      timestamp: baseTs,
+    })
     const followUpTracker = new ActiveFollowUpTracker()
     const rateLimiter = new GroupMinuteRateLimiter()
     const willingnessGate = new AmbientWillingnessGate(gateway)

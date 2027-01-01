@@ -4,12 +4,7 @@ import http from "node:http"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import test from "node:test"
-import {
-  AiRuntime,
-  createAiManagerHandles,
-  SECRET_MASK,
-  safeFetch,
-} from "../lib/index.js"
+import { AiRuntime, createAiManagerHandles, SECRET_MASK, safeFetch } from "../lib/index.js"
 
 test("SSRF blocks private/loopback/cloud-metadata IPs, Dual-Gate RBAC + TOCTOU SHA-256 HITL protects execution, and MCP stdio + Streamable HTTP (404 re-init) + 31 Manager RPCs succeed", async () => {
   const noopFetch = async () => new Response("ok", { status: 200 })
@@ -91,7 +86,9 @@ rl.on("line", line => {
             jsonrpc: "2.0",
             id: body.id,
             result: {
-              tools: [{ name: "ping_http", description: "HTTP连通检测", inputSchema: { type: "object" } }],
+              tools: [
+                { name: "ping_http", description: "HTTP连通检测", inputSchema: { type: "object" } },
+              ],
             },
           }),
         )
@@ -299,7 +296,11 @@ rl.on("line", line => {
     assert.equal(syncHttp.ok, true)
     const rawHttpSrv = runtime.listMcpServersRaw().find(s => s.id === "mcp_http_1")
     const httpCallOut = await runtime.mcpHttp.callTool(rawHttpSrv, "ping_http", {})
-    assert.equal(httpCallOut, "pong_from_sess_2", "404 expired session_1 re-initialized cleanly to sess_2")
+    assert.equal(
+      httpCallOut,
+      "pong_from_sess_2",
+      "404 expired session_1 re-initialized cleanly to sess_2",
+    )
   } finally {
     delete process.env.SECRET_MASTER_TOKEN
     await runtime.close()

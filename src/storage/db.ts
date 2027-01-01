@@ -1,38 +1,33 @@
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs"
+import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 
 export class AiSqliteDb {
-	readonly db: DatabaseSync;
-	readonly dbPath: string;
-	private closed = false;
+  readonly db: DatabaseSync
+  readonly dbPath: string
+  private closed = false
 
-	constructor(dataDir: string, filename = "philia-ai.sqlite") {
-		fs.mkdirSync(dataDir, { recursive: true });
-		this.dbPath = path.join(dataDir, filename);
-		this.db = new DatabaseSync(this.dbPath);
-		this.initPragmasAndSchema();
-	}
+  constructor(dataDir: string, filename = "philia-ai.sqlite") {
+    fs.mkdirSync(dataDir, { recursive: true })
+    this.dbPath = path.join(dataDir, filename)
+    this.db = new DatabaseSync(this.dbPath)
+    this.initPragmasAndSchema()
+  }
 
-	private ensureColumns(
-		table: string,
-		cols: Array<{ name: string; ddl: string }>,
-	): void {
-		const existingRows = this.db
-			.prepare(`PRAGMA table_info(${table})`)
-			.all() as Array<{
-			name: string;
-		}>;
-		const existing = new Set(existingRows.map((r) => r.name));
-		for (const col of cols) {
-			if (!existing.has(col.name)) {
-				this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`);
-			}
-		}
-	}
+  private ensureColumns(table: string, cols: Array<{ name: string; ddl: string }>): void {
+    const existingRows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name: string
+    }>
+    const existing = new Set(existingRows.map(r => r.name))
+    for (const col of cols) {
+      if (!existing.has(col.name)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`)
+      }
+    }
+  }
 
-	private initPragmasAndSchema(): void {
-		this.db.exec(`
+  private initPragmasAndSchema(): void {
+    this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
@@ -441,79 +436,77 @@ export class AiSqliteDb {
         token_usage_json TEXT,
         payload_json TEXT
       );
-    `);
+    `)
 
-		this.ensureColumns("delegates", [
-			{ name: "forward_captured_images", ddl: "INTEGER NOT NULL DEFAULT 1" },
-			{ name: "inject_captured_images", ddl: "INTEGER NOT NULL DEFAULT 1" },
-		]);
+    this.ensureColumns("delegates", [
+      { name: "forward_captured_images", ddl: "INTEGER NOT NULL DEFAULT 1" },
+      { name: "inject_captured_images", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    ])
 
-		this.ensureColumns("personas", [
-			{ name: "tagline", ddl: "TEXT NOT NULL DEFAULT ''" },
-			{ name: "identity_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
-			{ name: "voice_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
-			{ name: "examples_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
-			{ name: "register_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
-			{ name: "aliases_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
-			{ name: "interest_tags_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
-			{ name: "compiled_hash", ddl: "TEXT NOT NULL DEFAULT ''" },
-			{ name: "is_builtin", ddl: "INTEGER NOT NULL DEFAULT 0" },
-		]);
+    this.ensureColumns("personas", [
+      { name: "tagline", ddl: "TEXT NOT NULL DEFAULT ''" },
+      { name: "identity_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+      { name: "voice_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+      { name: "examples_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "register_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+      { name: "aliases_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "interest_tags_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+      { name: "compiled_hash", ddl: "TEXT NOT NULL DEFAULT ''" },
+      { name: "is_builtin", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    ])
 
-		this.ensureColumns("group_policies", [
-			{ name: "group_style", ddl: "TEXT NOT NULL DEFAULT 'natural_peer'" },
-			{ name: "show_profile_in_group", ddl: "INTEGER NOT NULL DEFAULT 0" },
-			{ name: "sticker_learning_enabled", ddl: "INTEGER NOT NULL DEFAULT 0" },
-			{ name: "slang_mining_enabled", ddl: "INTEGER NOT NULL DEFAULT 1" },
-			{ name: "poke_enabled", ddl: "INTEGER NOT NULL DEFAULT 1" },
-		]);
+    this.ensureColumns("group_policies", [
+      { name: "group_style", ddl: "TEXT NOT NULL DEFAULT 'natural_peer'" },
+      { name: "show_profile_in_group", ddl: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "sticker_learning_enabled", ddl: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "slang_mining_enabled", ddl: "INTEGER NOT NULL DEFAULT 1" },
+      { name: "poke_enabled", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    ])
 
-		this.ensureColumns("memories", [
-			{ name: "slot_key", ddl: "TEXT" },
-			{ name: "subject_user_id", ddl: "TEXT" },
-			{ name: "source_message_id", ddl: "TEXT" },
-			{ name: "importance", ddl: "REAL NOT NULL DEFAULT 0.55" },
-			{ name: "superseded_by", ddl: "TEXT" },
-			{ name: "expires_at", ddl: "INTEGER" },
-		]);
-		this.db.exec(
-			"CREATE INDEX IF NOT EXISTS idx_memories_slot ON memories(scope, subject_user_id, slot_key, status)",
-		);
+    this.ensureColumns("memories", [
+      { name: "slot_key", ddl: "TEXT" },
+      { name: "subject_user_id", ddl: "TEXT" },
+      { name: "source_message_id", ddl: "TEXT" },
+      { name: "importance", ddl: "REAL NOT NULL DEFAULT 0.55" },
+      { name: "superseded_by", ddl: "TEXT" },
+      { name: "expires_at", ddl: "INTEGER" },
+    ])
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_memories_slot ON memories(scope, subject_user_id, slot_key, status)",
+    )
 
-		this.ensureColumns("reminders", [
-			{ name: "recurrence", ddl: "TEXT NOT NULL DEFAULT ''" },
-			{ name: "persona_voiced", ddl: "INTEGER NOT NULL DEFAULT 1" },
-		]);
+    this.ensureColumns("reminders", [
+      { name: "recurrence", ddl: "TEXT NOT NULL DEFAULT ''" },
+      { name: "persona_voiced", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    ])
 
-		this.setMeta("schema_version", "3");
-	}
+    this.setMeta("schema_version", "3")
+  }
 
-	getMeta(key: string): string | undefined {
-		const row = this.db
-			.prepare("SELECT value FROM meta WHERE key = ?")
-			.get(key) as { value: string } | undefined;
-		return row?.value;
-	}
+  getMeta(key: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as
+      | { value: string }
+      | undefined
+    return row?.value
+  }
 
-	setMeta(key: string, value: string): void {
-		this.db
-			.prepare(
-				"INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-			)
-			.run(key, value);
-	}
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value)
+  }
 
-	getJournalMode(): string {
-		const row = this.db.prepare("PRAGMA journal_mode").get() as
-			| { journal_mode: string }
-			| undefined;
-		return (row?.journal_mode ?? "").toLowerCase();
-	}
+  getJournalMode(): string {
+    const row = this.db.prepare("PRAGMA journal_mode").get() as { journal_mode: string } | undefined
+    return (row?.journal_mode ?? "").toLowerCase()
+  }
 
-	close(): void {
-		if (!this.closed) {
-			this.closed = true;
-			this.db.close();
-		}
-	}
+  close(): void {
+    if (!this.closed) {
+      this.closed = true
+      this.db.close()
+    }
+  }
 }

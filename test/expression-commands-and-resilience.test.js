@@ -17,8 +17,8 @@ import {
   inspectMessage,
   isAiCommandText,
   isWithinQuietHours,
-  planOutboundDelivery,
   ProactivePrefsStore,
+  planOutboundDelivery,
   ReminderScheduler,
   StickerVault,
   tryHandleAiCommand,
@@ -132,15 +132,21 @@ test("IM expression parses reply/forward/extend segments, code-fence-safe inline
     const sRed = vault.upsert({ name: "红温", data: redPng, scope: "group:g_1", tags: ["红温"] })
     const sBlue = vault.upsert({ name: "冷静", data: bluePng, scope: "group:g_1", tags: ["冷静"] })
     assert.equal(sRed.deduplicated, false)
-    assert.equal(sBlue.deduplicated, false, "distinct solid-color PNGs must NOT falsely deduplicate")
+    assert.equal(
+      sBlue.deduplicated,
+      false,
+      "distinct solid-color PNGs must NOT falsely deduplicate",
+    )
 
     const greenMeme = buildSolidRgbaPng(160, 160, 40, 200, 90)
     assert.equal(
-      vault.observeCandidate({ scope: "group:g_1", senderId: "u_1", data: greenMeme }).readyToPromote,
+      vault.observeCandidate({ scope: "group:g_1", senderId: "u_1", data: greenMeme })
+        .readyToPromote,
       false,
     )
     assert.equal(
-      vault.observeCandidate({ scope: "group:g_1", senderId: "u_1", data: greenMeme }).readyToPromote,
+      vault.observeCandidate({ scope: "group:g_1", senderId: "u_1", data: greenMeme })
+        .readyToPromote,
       false,
     )
     const thirdDiffSender = vault.observeCandidate({
@@ -303,7 +309,10 @@ test("Self-service /ai commands prevent member privilege escalation & group priv
     }
 
     // Parallel read-only tool batch test
-    if (Array.isArray(body.messages) && body.messages.some(m => String(m.content ?? "").includes("并行抓取两个网页"))) {
+    if (
+      Array.isArray(body.messages) &&
+      body.messages.some(m => String(m.content ?? "").includes("并行抓取两个网页"))
+    ) {
       const hasToolOutputs = body.messages.some(m => m.role === "tool")
       if (!hasToolOutputs) {
         return new Response(
@@ -470,7 +479,10 @@ test("Self-service /ai commands prevent member privilege escalation & group priv
     assert.equal(mined.verifiedOccurrences, 5)
     assert.equal(mined.promotedCount, 1)
     const activeGroupSlang = rt.memories.list({ scope: "group:g_gamers", status: "active" })
-    assert.equal(activeGroupSlang.some(m => m.content.includes("发车暗号77")), true)
+    assert.equal(
+      activeGroupSlang.some(m => m.content.includes("发车暗号77")),
+      true,
+    )
     assert.equal(
       rt.memories.list({ scope: "group:g_gamers" }).some(m => m.content.includes("不存在的幻觉梗")),
       false,
@@ -497,7 +509,11 @@ test("Self-service /ai commands prevent member privilege escalation & group priv
         }),
       },
     })
-    assert.match(voicedDroppedDigits, /15:30.*402.*8800/, "digit loss must fall back to verbatim message")
+    assert.match(
+      voicedDroppedDigits,
+      /15:30.*402.*8800/,
+      "digit loss must fall back to verbatim message",
+    )
 
     let firedMessages = 0
     const recurringRmd = new ReminderScheduler(rt.sqlite, {
@@ -517,7 +533,11 @@ test("Self-service /ai commands prevent member privilege escalation & group priv
     await recurringRmd.tick(nowTs + 12_000)
     assert.equal(firedMessages, 1)
     const rescheduled = recurringRmd.getById(createdRec.id)
-    assert.equal(rescheduled?.status, "pending", "recurring reminder stays pending with advanced fireAt")
+    assert.equal(
+      rescheduled?.status,
+      "pending",
+      "recurring reminder stays pending with advanced fireAt",
+    )
     assert.ok((rescheduled?.fireAt ?? 0) >= nowTs + 600_000)
     recurringRmd.close()
 

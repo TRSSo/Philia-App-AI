@@ -68,8 +68,14 @@ test("Group ring buffer defangs role spoofing, debouncer coalesces & preempts st
   assert.equal(breaker.allowPeerExchange("g_1", "u_1").allowed, false)
   assert.equal(breaker.evaluateAdminKillSwitch("g_1", "#恢复", "owner"), "unmuted")
 
-  assert.equal(breaker.allowPeerExchange("g_1", "bot_peer", { isLikelyBot: true, now: 1000 }).allowed, true)
-  assert.equal(breaker.allowPeerExchange("g_1", "bot_peer", { isLikelyBot: true, now: 2000 }).allowed, true)
+  assert.equal(
+    breaker.allowPeerExchange("g_1", "bot_peer", { isLikelyBot: true, now: 1000 }).allowed,
+    true,
+  )
+  assert.equal(
+    breaker.allowPeerExchange("g_1", "bot_peer", { isLikelyBot: true, now: 2000 }).allowed,
+    true,
+  )
   const thirdBot = breaker.allowPeerExchange("g_1", "bot_peer", { isLikelyBot: true, now: 3000 })
   assert.equal(thirdBot.allowed, false)
   assert.equal(thirdBot.reason, "BOT_LOOP_RATE_EXCEEDED")
@@ -94,7 +100,9 @@ test("Group ring buffer defangs role spoofing, debouncer coalesces & preempts st
     fetchImpl: async () =>
       new Response(
         JSON.stringify({
-          choices: [{ finish_reason: "length", message: { content: '{"reply":true,"score":0.99' } }],
+          choices: [
+            { finish_reason: "length", message: { content: '{"reply":true,"score":0.99' } },
+          ],
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       ),
