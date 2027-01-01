@@ -7,10 +7,19 @@ import type { MemoryScope } from "../storage/scoped-memory.js"
 const AI_COMMAND_GUARD_RE =
   /^(?:[/#]ai(?:\.clear|帮助|状态|人格|画像|记忆|忘掉|好感|总结|重置|help|status|persona|profile|memory|forget|affinity|recap|reset)?(?=$|[\s:：])|#爬楼(?=$|[\s\d:：])|\/(?:approve|reject)(?=$|\s))/i
 
-export function isAiCommandText(rawText: string): boolean {
-  const trimmed = rawText.trim()
-  if (!trimmed) return false
-  return AI_COMMAND_GUARD_RE.test(trimmed)
+function normalizeWithCustomPrefix(trimmed: string, customPrefix?: string): string {
+  if (!trimmed) return ""
+  const p = customPrefix?.trim()
+  if (p && p !== "/" && p !== "#" && trimmed.startsWith(p)) {
+    return `/${trimmed.slice(p.length)}`
+  }
+  return trimmed
+}
+
+export function isAiCommandText(rawText: string, customPrefix?: string): boolean {
+  const normalized = normalizeWithCustomPrefix(rawText.trim(), customPrefix)
+  if (!normalized) return false
+  return AI_COMMAND_GUARD_RE.test(normalized)
 }
 
 export function resolveEffectiveUserRole(ctx: {
@@ -40,6 +49,10 @@ export interface CommandReplyContext {
   self: { id: string; name: string }
   project?: {
     config?: {
+      command?: {
+        prefix?: string
+        split?: string
+      }
       permission?: {
         owners?: Array<string | number>
         admins?: Array<string | number>
@@ -62,7 +75,8 @@ export async function tryHandleAiCommand(
   rt: AiRuntime,
   rawText: string,
 ): Promise<boolean> {
-  const trimmed = rawText.trim()
+  const customPrefix = ctx.project?.config?.command?.prefix
+  const trimmed = normalizeWithCustomPrefix(rawText.trim(), customPrefix)
   if (!isAiCommandText(trimmed)) return false
 
   // Let adminPlugin handle /approve & /reject when arguments are valid, or intercept unauthorized / malformed calls cleanly without leaking to LLM
@@ -302,6 +316,7 @@ export async function tryHandleAiCommand(
     }
     const targetScope: MemoryScope =
       isGroup && groupId ? `user_in_group:${groupId}:${userId}` : `private:${userId}`
+    const canceledQueued = rt.memoryLifecycle.cancelPendingForUserKeyword(targetScope, userId, kw)
     const removed = rt.memories.forgetForUser({
       scopes: [targetScope],
       userId,
@@ -314,8 +329,8 @@ export async function tryHandleAiCommand(
       useLlm: false,
     })
     await ctx.reply(
-      removed > 0
-        ? `已为你清除 ${removed} 条匹配「${kw}」的记忆并同步更新画像。`
+      removed > 0 || canceledQueued > 0
+        ? `已为你清除 ${removed} 条匹配「${kw}」的记忆${canceledQueued > 0 ? `（并拦截 ${canceledQueued} 条待提炼队列）` : ""}并同步更新画像。`
         : `未找到与「${kw}」相关的本人记忆条目。`,
     )
     return true

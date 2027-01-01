@@ -17,13 +17,41 @@ export interface BotMoodRecord {
 }
 
 const SERIOUS_CODE_OR_ERROR_RE =
-  /(```|`[^`]{4,}`|traceback|exception|error:|typeerror|syntaxerror|referenceerror|segfault|panic:|stack\s*trace|报错|崩溃|异常|排查|怎么修|挂了|死锁|内存泄漏|sql|select\s+.+\s+from|dockerfile|nginx|systemd|权限拒绝|编译失败)/i
+  /(```|`[^`\n]{4,}`|traceback|exception|error:|typeerror|syntaxerror|referenceerror|segfault|panic:|stack[ \t]?trace|报错|崩溃|异常|排查|怎么修|挂了|死锁|内存泄漏|sql|dockerfile|nginx|systemd|权限拒绝|编译失败)/i
+
+function hasSqlSelectFromClause(text: string): boolean {
+  const lower = text.slice(0, 4096).toLowerCase()
+  let searchFrom = 0
+  while (searchFrom < lower.length) {
+    const sel = lower.indexOf("select", searchFrom)
+    if (sel < 0) return false
+    const beforeOk = sel === 0 || !/[a-z0-9_]/.test(lower[sel - 1] ?? "")
+    const afterChar = lower[sel + 6] ?? ""
+    if (beforeOk && /\s/.test(afterChar)) {
+      let cur = sel + 7
+      while (cur < lower.length && /\s/.test(lower[cur] ?? "")) cur++
+      if (cur < lower.length) {
+        const frm = lower.indexOf("from", cur)
+        if (
+          frm > cur &&
+          /\s/.test(lower[frm - 1] ?? "") &&
+          (frm + 4 >= lower.length || /\s/.test(lower[frm + 4] ?? ""))
+        ) {
+          return true
+        }
+      }
+    }
+    searchFrom = sel + 6
+  }
+  return false
+}
 
 export function detectSeriousTurnOverride(userText: string, hasToolActivity = false): boolean {
   if (hasToolActivity) return true
   const trimmed = userText.trim()
-  if (SERIOUS_CODE_OR_ERROR_RE.test(trimmed)) return true
-  if (trimmed.length >= 220 && /\n/.test(trimmed)) return true
+  if (!trimmed) return false
+  if (SERIOUS_CODE_OR_ERROR_RE.test(trimmed) || hasSqlSelectFromClause(trimmed)) return true
+  if (trimmed.length >= 220 && trimmed.includes("\n")) return true
   return false
 }
 
@@ -107,7 +135,7 @@ export class BotMoodEngine {
       : Math.max(0, cur.recentSpamScore - 0.3)
 
     const hour = new Date(now).getHours()
-    let nextMood: BotMoodKind = cur.mood
+    let nextMood: BotMoodKind
     if (opts.seriousOverride) {
       nextMood = "focused"
     } else if (nextBattery < 25 || (hour >= 2 && hour < 6 && nextBattery < 55)) {

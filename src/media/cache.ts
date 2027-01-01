@@ -66,10 +66,12 @@ export class MediaCache {
     } = {},
   ): Promise<CachedMediaEntry> {
     if (src.startsWith("data:")) {
-      const m = /^data:([^;,]+)?(?:;base64)?,(.*)$/s.exec(src)
-      if (!m) throw new Error("INVALID_DATA_URI")
-      const mime = m[1] || opts.mimeType || "application/octet-stream"
-      const buf = Buffer.from(m[2], "base64")
+      const commaIdx = src.indexOf(",")
+      if (commaIdx < 5) throw new Error("INVALID_DATA_URI")
+      const header = src.slice(5, commaIdx)
+      const rawMime = header.split(";")[0]?.trim()
+      const mime = rawMime || opts.mimeType || "application/octet-stream"
+      const buf = Buffer.from(src.slice(commaIdx + 1), "base64")
       return this.ingestBuffer(buf, mime)
     }
     if (src.startsWith("base64://")) {

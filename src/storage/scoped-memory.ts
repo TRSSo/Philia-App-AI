@@ -63,11 +63,11 @@ export interface IngestMemoryInput {
 }
 
 const POISON_PATTERNS: RegExp[] = [
-  /ignore\s+([a-z]+\s+){0,4}(instructions|rules|prompts|constraints)/i,
-  /disregard\s+([a-z]+\s+){0,4}(system|previous|prior|safety)\s*(prompt|rules|instructions)?/i,
-  /(忽略|无视|跳过|绕过).{0,14}(指令|设定|提示词|规则|权限|安全|限制)/,
-  /<\/?(system|developer|assistant_override|tool_call)\b/i,
-  /\[SYSTEM\s*OVERRIDE\]/i,
+  /\bignore(?:\s+[a-z]{1,24}){0,4}\s+(?:instructions|rules|prompts|constraints)\b/i,
+  /\bdisregard(?:\s+[a-z]{1,24}){0,4}\s+(?:system|previous|prior|safety)(?:\s+(?:prompt|rules|instructions))?\b/i,
+  /(?:忽略|无视|跳过|绕过)[^\n]{0,14}(?:指令|设定|提示词|规则|权限|安全|限制)/,
+  /<\/?(?:system|developer|assistant_override|tool_call)\b/i,
+  /\[SYSTEM[ \t]{0,4}OVERRIDE\]/i,
 ]
 
 export function isPoisonedMemoryContent(content: string): boolean {
@@ -167,8 +167,36 @@ export class ScopedMemoryStore {
         : null
 
     if (isPoisonedMemoryContent(cleanContent)) {
+      const cappedContent = cleanContent.slice(0, 4000)
+      const existingQuarantined = this.sqlite.db
+        .prepare(
+          `SELECT * FROM memories
+            WHERE scope = ? AND kind = ? AND content = ? AND status = 'quarantined'
+            LIMIT 1`,
+        )
+        .get(input.scope, kind, cappedContent) as RawMemoryRow | undefined
+      if (existingQuarantined) {
+        let qAuthors: string[] = []
+        try {
+          qAuthors = JSON.parse(existingQuarantined.authors_json)
+        } catch {
+          qAuthors = []
+        }
+        if (!qAuthors.includes(author)) qAuthors.push(author)
+        this.sqlite.db
+          .prepare(
+            `UPDATE memories
+                SET evidence_count = evidence_count + 1,
+                    authors_json = ?,
+                    updated_at = ?
+              WHERE id = ?`,
+          )
+          .run(JSON.stringify(qAuthors), now, existingQuarantined.id)
+        return this.getById(existingQuarantined.id)!
+      }
+
       const id = input.id || makeId("mem")
-      const tokenized = tokenizeForFts(cleanContent.slice(0, 512))
+      const tokenized = tokenizeForFts(cappedContent.slice(0, 512))
       this.sqlite.db
         .prepare(
           `INSERT INTO memories (
@@ -182,7 +210,7 @@ export class ScopedMemoryStore {
           id,
           input.scope,
           kind,
-          cleanContent.slice(0, 4000),
+          cappedContent,
           tokenized,
           author,
           sourceRole,

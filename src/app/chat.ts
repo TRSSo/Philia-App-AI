@@ -347,7 +347,9 @@ export const chatPlugin = new createPlugin(
   const inspected = inspectMessage(evt, ctx.self.id)
 
   // Zero-leak self-service command interception (even without trailing space or when permission denied!)
-  if (inspected.text && isAiCommandText(inspected.text)) {
+  const customPrefix = (ctx.project as { config?: { command?: { prefix?: string } } } | undefined)
+    ?.config?.command?.prefix
+  if (inspected.text && isAiCommandText(inspected.text, customPrefix)) {
     await tryHandleAiCommand(ctx, rt, inspected.text)
     return
   }

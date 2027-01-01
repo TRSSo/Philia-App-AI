@@ -1,4 +1,4 @@
-import { safeFetch } from "../../util.js"
+import { safeFetch, stripTrailingSlashes } from "../../util.js"
 import { canonicalizeTools } from "../prompt-assembler.js"
 import type {
   AdapterCallOptions,
@@ -19,7 +19,7 @@ function resolveAnthropicThinkingBudget(
 
 export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<LlmResponse> {
   const { provider, model, request, allowLocalhost, fetchImpl } = opts
-  const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+  const cleanBase = stripTrailingSlashes(provider.baseUrl)
   const baseWithVer = /\/v1$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1`
   const url = `${baseWithVer}/messages`
   const tools = request.tools?.length ? canonicalizeTools(request.tools) : []

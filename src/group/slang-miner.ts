@@ -1,6 +1,7 @@
 import type { LlmGateway } from "../llm/gateway.js"
 import type { AiSqliteDb } from "../storage/db.js"
 import { isPoisonedMemoryContent, type ScopedMemoryStore } from "../storage/scoped-memory.js"
+import { extractOutermostJsonObject } from "../util.js"
 import type { GroupMessageLogStore } from "./message-log.js"
 
 interface ProposedSlangCandidate {
@@ -22,6 +23,10 @@ export class GroupSlangMiner {
   ) {}
 
   notifyHumanMessage(groupId: string): void {
+    if (!this.msgCounters.has(groupId) && this.msgCounters.size >= 2048) {
+      const oldestKey = this.msgCounters.keys().next().value
+      if (oldestKey !== undefined) this.msgCounters.delete(oldestKey)
+    }
     const next = (this.msgCounters.get(groupId) ?? 0) + 1
     this.msgCounters.set(groupId, next)
     if (next >= this.sampleEveryNMessages) {
@@ -70,9 +75,9 @@ export class GroupSlangMiner {
         return { verifiedOccurrences: 0, promotedCount: 0 }
       }
 
-      const jsonMatch = /\{[\s\S]*\}/.exec(res.text)
-      if (!jsonMatch) return { verifiedOccurrences: 0, promotedCount: 0 }
-      const parsed = JSON.parse(jsonMatch[0]) as {
+      const jsonSlice = extractOutermostJsonObject(res.text)
+      if (!jsonSlice) return { verifiedOccurrences: 0, promotedCount: 0 }
+      const parsed = JSON.parse(jsonSlice) as {
         slang?: ProposedSlangCandidate[]
       }
       const candidates = Array.isArray(parsed.slang) ? parsed.slang : []
@@ -96,11 +101,14 @@ export class GroupSlangMiner {
 
         const prevRow = this.sqlite.db
           .prepare(
-            "SELECT message_ids_json FROM group_slang_candidates WHERE group_id = ? AND phrase = ?",
+            "SELECT authors_json, message_ids_json FROM group_slang_candidates WHERE group_id = ? AND phrase = ?",
           )
-          .get(groupId, phrase) as { message_ids_json?: string } | undefined
+          .get(groupId, phrase) as { authors_json?: string; message_ids_json?: string } | undefined
         const alreadyCountedIds = new Set<string>(
           prevRow?.message_ids_json ? JSON.parse(prevRow.message_ids_json) : [],
+        )
+        const unionAuthors = new Set<string>(
+          prevRow?.authors_json ? JSON.parse(prevRow.authors_json) : [],
         )
 
         const newlyVerifiedMsgs = claimedIds
@@ -123,6 +131,7 @@ export class GroupSlangMiner {
 
         for (const msg of newlyVerifiedMsgs) {
           alreadyCountedIds.add(msg.messageId)
+          unionAuthors.add(msg.userId)
           verifiedOccurrences++
           const memRec = this.memories.ingest({
             scope: `group:${groupId}`,
@@ -142,7 +151,7 @@ export class GroupSlangMiner {
           }
         }
 
-        const allAuthors = [...new Set(newlyVerifiedMsgs.map(m => m.userId))]
+        const allAuthors = [...unionAuthors]
         this.sqlite.db
           .prepare(
             `INSERT INTO group_slang_candidates (
@@ -150,6 +159,7 @@ export class GroupSlangMiner {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(group_id, phrase) DO UPDATE SET
               meaning = CASE WHEN excluded.meaning != '' THEN excluded.meaning ELSE group_slang_candidates.meaning END,
+              authors_json = excluded.authors_json,
               message_ids_json = excluded.message_ids_json,
               occurrences = excluded.occurrences,
               status = excluded.status,

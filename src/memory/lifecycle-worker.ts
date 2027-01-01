@@ -7,7 +7,7 @@ import {
   type ScopedMemoryStore,
 } from "../storage/scoped-memory.js"
 import type { UserProfileStore } from "../storage/user-profile.js"
-import { makeId } from "../util.js"
+import { extractOutermostJsonObject, makeId } from "../util.js"
 
 export interface MemoryTurnCandidate {
   scope: MemoryScope
@@ -33,8 +33,70 @@ interface ExtractedFactItem {
   supersedesIds?: string[]
 }
 
-const LOW_SIGNAL_ACK_RE =
-  /^(嗯+|哦+|好+|好的|收到|谢谢|多谢|哈哈+|嘿嘿+|笑死|6+|？+|\?+|ok|okay|thanks|thx|lol|\.{1,6}|\[图片消息\])+$/i
+const LOW_SIGNAL_PHRASES = [
+  "[图片消息]",
+  "[图片]",
+  "[表情]",
+  "okay",
+  "thanks",
+  "thx",
+  "lol",
+  "ok",
+  "好的",
+  "收到",
+  "谢谢",
+  "多谢",
+  "笑死",
+  "嘿嘿",
+  "哈哈",
+] as const
+
+const LOW_SIGNAL_SINGLE_CHARS = new Set([
+  "嗯",
+  "哦",
+  "好",
+  "哈",
+  "嘿",
+  "6",
+  "？",
+  "?",
+  ".",
+  "。",
+  "!",
+  "！",
+  "~",
+  "～",
+  ",",
+  "，",
+  " ",
+  "\t",
+  "\n",
+  "\r",
+])
+
+export function isLowSignalAcknowledgement(text: string): boolean {
+  const lower = text.trim().toLowerCase()
+  if (!lower) return true
+  let i = 0
+  while (i < lower.length) {
+    let matchedPhrase = false
+    for (const phrase of LOW_SIGNAL_PHRASES) {
+      if (lower.startsWith(phrase, i)) {
+        i += phrase.length
+        matchedPhrase = true
+        break
+      }
+    }
+    if (matchedPhrase) continue
+    const ch = lower[i] ?? ""
+    if (LOW_SIGNAL_SINGLE_CHARS.has(ch)) {
+      i++
+      continue
+    }
+    return false
+  }
+  return true
+}
 
 const HIGH_SIGNAL_CUE_RE =
   /(我(是|在|用|喜欢|讨厌|习惯|偏好|住在|打算|准备|叫|不吃|过敏|负责|主修|平时)|记住|别忘了|以后叫我|我的(生日|电脑|系统|工作|猫|狗|目标|项目)|prefer|favorite|my\s+(name|os|job|project))/i
@@ -46,7 +108,7 @@ export function shouldConsiderForMemoryExtraction(userText: string): {
   const trimmed = userText.trim()
   if (trimmed.length < 5) return { eligible: false, highSignal: false }
   if (/^[/#]/.test(trimmed)) return { eligible: false, highSignal: false }
-  if (LOW_SIGNAL_ACK_RE.test(trimmed)) return { eligible: false, highSignal: false }
+  if (isLowSignalAcknowledgement(trimmed)) return { eligible: false, highSignal: false }
   const highSignal = HIGH_SIGNAL_CUE_RE.test(trimmed)
   if (!highSignal && trimmed.length < 14) {
     return { eligible: false, highSignal: false }
@@ -68,6 +130,10 @@ export class MemoryLifecycleWorker {
     opts: { debounceMs?: number } = {},
   ) {
     this.debounceMs = opts.debounceMs ?? 15_000
+    // Recover any rows stranded in 'processing' by a previous abnormal process exit
+    this.sqlite.db
+      .prepare("UPDATE memory_extract_queue SET status = 'pending' WHERE status = 'processing'")
+      .run()
   }
 
   enqueueTurn(turn: MemoryTurnCandidate): {
@@ -135,6 +201,45 @@ export class MemoryLifecycleWorker {
       : this.sqlite.db
           .prepare("DELETE FROM memory_extract_queue WHERE scope LIKE ? AND status = 'pending'")
           .run(`${scopePrefix}%`)
+    return Number(res.changes)
+  }
+
+  cancelPendingForUserKeyword(scope: MemoryScope, userId: string, keyword: string): number {
+    const kw = keyword.trim()
+    if (!kw) return 0
+    if (/^(全部|all|\*)$/i.test(kw)) {
+      return this.cancelPending(scope, userId)
+    }
+    const lowerKw = kw.toLowerCase()
+    const rows = this.sqlite.db
+      .prepare(
+        "SELECT id, user_text, assistant_text FROM memory_extract_queue WHERE scope = ? AND user_id = ? AND status = 'pending'",
+      )
+      .all(scope, userId) as Array<{ id: string; user_text: string; assistant_text: string }>
+    const matchedIds = rows
+      .filter(
+        r =>
+          String(r.user_text ?? "")
+            .toLowerCase()
+            .includes(lowerKw) ||
+          String(r.assistant_text ?? "")
+            .toLowerCase()
+            .includes(lowerKw),
+      )
+      .map(r => r.id)
+    if (matchedIds.length === 0) return 0
+    const placeholders = matchedIds.map(() => "?").join(", ")
+    const res = this.sqlite.db
+      .prepare(`DELETE FROM memory_extract_queue WHERE id IN (${placeholders})`)
+      .run(...matchedIds)
+    if (matchedIds.length === rows.length) {
+      const bucketKey = `${scope}::${userId}`
+      const timer = this.timers.get(bucketKey)
+      if (timer) {
+        clearTimeout(timer)
+        this.timers.delete(bucketKey)
+      }
+    }
     return Number(res.changes)
   }
 
@@ -334,10 +439,10 @@ export class MemoryLifecycleWorker {
       return []
     }
 
-    const match = /\{[\s\S]*\}/.exec(res.text)
-    if (!match) return []
+    const jsonSlice = extractOutermostJsonObject(res.text)
+    if (!jsonSlice) return []
     try {
-      const parsed = JSON.parse(match[0]) as { facts?: ExtractedFactItem[] }
+      const parsed = JSON.parse(jsonSlice) as { facts?: ExtractedFactItem[] }
       return Array.isArray(parsed.facts) ? parsed.facts : []
     } catch {
       return []
@@ -382,9 +487,9 @@ export class MemoryLifecycleWorker {
           ],
         })
         if (res.finishReason !== "length") {
-          const jsonMatch = /\{[\s\S]*\}/.exec(res.text)
-          if (jsonMatch) {
-            const parsed = JSON.parse(jsonMatch[0]) as {
+          const jsonSlice = extractOutermostJsonObject(res.text)
+          if (jsonSlice) {
+            const parsed = JSON.parse(jsonSlice) as {
               summaryText?: string
               traits?: string[]
               preferences?: string[]

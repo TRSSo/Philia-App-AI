@@ -1,4 +1,5 @@
 import type { LlmGateway } from "../llm/gateway.js"
+import { extractOutermostJsonObject } from "../util.js"
 
 export type GroupSocialStyle = "strict_helper" | "natural_peer" | "lively_companion"
 
@@ -30,6 +31,24 @@ export class AmbientWillingnessGate {
 
   constructor(private readonly gateway: LlmGateway) {}
 
+  private pruneStaleBuckets(now: number): void {
+    if (this.lastAmbientAt.size > 512) {
+      for (const [gid, ts] of this.lastAmbientAt.entries()) {
+        if (now - ts >= 3_600_000) this.lastAmbientAt.delete(gid)
+      }
+    }
+    if (this.hourlyReplies.size > 512) {
+      for (const [gid, list] of this.hourlyReplies.entries()) {
+        const active = list.filter(ts => now - ts < 3_600_000)
+        if (active.length === 0) {
+          this.hourlyReplies.delete(gid)
+        } else {
+          this.hourlyReplies.set(gid, active)
+        }
+      }
+    }
+  }
+
   passesDeterministicStage(input: AmbientGateCheckInput): {
     pass: boolean
     reason?: string
@@ -51,6 +70,7 @@ export class AmbientWillingnessGate {
     }
 
     const now = input.now ?? Date.now()
+    this.pruneStaleBuckets(now)
     const last = this.lastAmbientAt.get(input.groupId) ?? 0
     if (last > 0 && now - last < input.minGapSeconds * 1000) {
       return { pass: false, reason: "MIN_GAP_COOLDOWN" }
@@ -59,7 +79,11 @@ export class AmbientWillingnessGate {
     const recentHour = (this.hourlyReplies.get(input.groupId) ?? []).filter(
       ts => now - ts < 3_600_000,
     )
-    this.hourlyReplies.set(input.groupId, recentHour)
+    if (recentHour.length === 0) {
+      this.hourlyReplies.delete(input.groupId)
+    } else {
+      this.hourlyReplies.set(input.groupId, recentHour)
+    }
     if (recentHour.length >= input.hourlyCap) {
       return { pass: false, reason: "HOURLY_CAP_REACHED" }
     }
@@ -68,6 +92,7 @@ export class AmbientWillingnessGate {
   }
 
   commitReply(groupId: string, now = Date.now()): void {
+    this.pruneStaleBuckets(now)
     this.lastAmbientAt.set(groupId, now)
     const recentHour = (this.hourlyReplies.get(groupId) ?? []).filter(ts => now - ts < 3_600_000)
     recentHour.push(now)
@@ -116,9 +141,9 @@ export class AmbientWillingnessGate {
         return { shouldReply: false, reason: "STAGE2_TRUNCATED_OR_EMPTY" }
       }
 
-      const jsonMatch = /\{[\s\S]*\}/.exec(res.text)
-      if (!jsonMatch) return { shouldReply: false, reason: "STAGE2_INVALID_JSON" }
-      const parsed = JSON.parse(jsonMatch[0]) as {
+      const jsonSlice = extractOutermostJsonObject(res.text)
+      if (!jsonSlice) return { shouldReply: false, reason: "STAGE2_INVALID_JSON" }
+      const parsed = JSON.parse(jsonSlice) as {
         reply?: boolean
         score?: number
       }

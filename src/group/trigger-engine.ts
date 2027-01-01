@@ -49,12 +49,20 @@ const EXIT_WINDOW_RE =
 export class ActiveFollowUpTracker {
   private windows = new Map<string, ActiveWindowEntry>()
 
+  private pruneExpired(now: number): void {
+    if (this.windows.size <= 512) return
+    for (const [k, v] of this.windows.entries()) {
+      if (now >= v.expiresAt) this.windows.delete(k)
+    }
+  }
+
   openWindow(
     groupId: string,
     userId: string,
     opts: { durationMs?: number; tier?: GroupTriggerTier; now?: number } = {},
   ): void {
     const now = opts.now ?? Date.now()
+    this.pruneExpired(now)
     const duration = opts.durationMs ?? (opts.tier === "ambient" ? 45_000 : 60_000)
     this.windows.set(`${groupId}:${userId}`, {
       expiresAt: now + duration,
@@ -103,6 +111,13 @@ export class GroupMinuteRateLimiter {
   private buckets = new Map<string, number[]>()
 
   allow(groupId: string, limitPerMin: number, now = Date.now()): boolean {
+    if (this.buckets.size > 512) {
+      for (const [gid, list] of this.buckets.entries()) {
+        const alive = list.filter(ts => now - ts < 60_000)
+        if (alive.length === 0) this.buckets.delete(gid)
+        else this.buckets.set(gid, alive)
+      }
+    }
     const cap = Math.max(1, limitPerMin)
     const recent = (this.buckets.get(groupId) ?? []).filter(ts => now - ts < 60_000)
     if (recent.length >= cap) {

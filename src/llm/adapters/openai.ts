@@ -1,4 +1,4 @@
-import { safeFetch } from "../../util.js"
+import { safeFetch, stripTrailingSlashes } from "../../util.js"
 import { canonicalizeTools } from "../prompt-assembler.js"
 import type {
   AdapterCallOptions,
@@ -29,13 +29,13 @@ function parseToolArgs(raw: string): {
 }
 
 function joinEndpoint(baseUrl: string, suffix: string): string {
-  const clean = baseUrl.replace(/\/+$/, "")
+  const clean = stripTrailingSlashes(baseUrl)
   if (clean.endsWith(suffix)) return clean
   return `${clean}${suffix}`
 }
 
-function isReasoningModelId(model: string): boolean {
-  return /(^|\/)(o1|o3|o4|deepseek-r1|deepseek-reasoner|qwq)/i.test(model)
+export function isReasoningModelId(model: string): boolean {
+  return /(^|\/)(o1|o3|o4|gpt-5|deepseek-r1|deepseek-reasoner|qwq)/i.test(model)
 }
 
 export async function callOpenAiChatAdapter(opts: AdapterCallOptions): Promise<LlmResponse> {
@@ -112,15 +112,13 @@ export async function callOpenAiChatAdapter(opts: AdapterCallOptions): Promise<L
   }
   flushPendingToolMedia()
 
-  const reasoningActive = Boolean(
-    (request.reasoningEffort && request.reasoningEffort !== "off") || isReasoningModelId(model),
-  )
+  const isReasoning = isReasoningModelId(model)
   const useCompatTokenKey = provider.protocol === "openai-compat"
 
   const body: Record<string, unknown> = {
     model,
     messages,
-    ...(typeof request.temperature === "number" && !reasoningActive
+    ...(typeof request.temperature === "number" && !isReasoning
       ? { temperature: request.temperature }
       : {}),
     ...(typeof request.maxOutputTokens === "number"
@@ -130,7 +128,12 @@ export async function callOpenAiChatAdapter(opts: AdapterCallOptions): Promise<L
       : {}),
   }
 
-  if (request.reasoningEffort && request.reasoningEffort !== "off" && !useCompatTokenKey) {
+  if (
+    isReasoning &&
+    !useCompatTokenKey &&
+    request.reasoningEffort &&
+    request.reasoningEffort !== "off"
+  ) {
     body.reasoning_effort = request.reasoningEffort === "minimal" ? "low" : request.reasoningEffort
   }
 
@@ -309,18 +312,22 @@ export async function callOpenAiResponsesAdapter(opts: AdapterCallOptions): Prom
   }
   flushPendingToolMedia()
 
+  const isReasoning = isReasoningModelId(model)
   const body: Record<string, unknown> = {
     model,
     instructions: request.systemPrompt,
     input,
     store: false,
-    include: ["reasoning.encrypted_content"],
+    ...(isReasoning ? { include: ["reasoning.encrypted_content"] } : {}),
+    ...(typeof request.temperature === "number" && !isReasoning
+      ? { temperature: request.temperature }
+      : {}),
     ...(typeof request.maxOutputTokens === "number"
       ? { max_output_tokens: request.maxOutputTokens }
       : {}),
   }
 
-  if (request.reasoningEffort && request.reasoningEffort !== "off") {
+  if (isReasoning && request.reasoningEffort && request.reasoningEffort !== "off") {
     body.reasoning = {
       effort: request.reasoningEffort === "minimal" ? "low" : request.reasoningEffort,
     }

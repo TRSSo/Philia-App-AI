@@ -20,7 +20,6 @@ import AIProject, {
   extractReadableMarkdown,
   fetchTextWithCap,
   LlmGateway,
-  planOutboundDelivery,
   ReminderScheduler,
   runBuiltinWebSearch,
   SECRET_MASK,
@@ -39,7 +38,7 @@ test("Zero-eval math & time/radix builtin handles expressions, timezone formatti
   assert.throws(() => evaluateSafeMathExpression("10 / 0"), /CALC_DIV_ZERO/)
   assert.throws(() => evaluateSafeMathExpression("2 ^ 5000"), /CALC_EXPONENT_OVERFLOW/)
   assert.throws(
-    () => evaluateSafeMathExpression("(".repeat(40) + "1" + ")".repeat(40)),
+    () => evaluateSafeMathExpression(`${"(".repeat(40)}1${")".repeat(40)}`),
     /CALC_MAX_DEPTH/,
   )
 
@@ -64,7 +63,7 @@ test("Streaming web_fetch enforces 512KiB cap & redirect SSRF check, and zero-ke
       res.write(
         '<!doctype html><html><head><title>超大文档测试</title><script>alert("xss")</script></head><body><h1>核心章节</h1><pre><code>const x = 42;</code></pre><p><a href="/docs/intro">入门指南</a></p>',
       )
-      const chunk = "<p>" + "测试段落内容".repeat(400) + "</p>\n"
+      const chunk = `<p>${"测试段落内容".repeat(400)}</p>\n`
       for (let i = 0; i < 60; i++) {
         res.write(chunk)
       }

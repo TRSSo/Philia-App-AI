@@ -101,7 +101,14 @@ import {
 import { PersistentSessionStore } from "./storage/session-store.js"
 import { StickerVault } from "./storage/sticker-vault.js"
 import { UserProfileStore } from "./storage/user-profile.js"
-import { type CancelToken, isRedactedPlaceholder, makeId, maskSecret, SECRET_MASK } from "./util.js"
+import {
+  type CancelToken,
+  extractOutermostJsonObject,
+  isRedactedPlaceholder,
+  makeId,
+  maskSecret,
+  SECRET_MASK,
+} from "./util.js"
 
 export type { PersonaRecord }
 
@@ -168,6 +175,7 @@ interface TurnMediaBag {
   stickerSent: boolean
   imageGenCount: number
   toolTainted: boolean
+  untrustedQuote?: boolean
 }
 
 const SENSITIVE_HEADER_RE = /(authorization|api[-_]?key|token|secret|cookie)/i
@@ -472,9 +480,9 @@ export class AiRuntime {
           ],
         })
 
-        const match = /\{[\s\S]*\}/.exec(vlmRes.text)
-        if (!match) return
-        const parsed = JSON.parse(match[0]) as {
+        const jsonSlice = extractOutermostJsonObject(vlmRes.text)
+        if (!jsonSlice) return
+        const parsed = JSON.parse(jsonSlice) as {
           safe?: boolean
           reason?: string
           name?: string
@@ -2122,6 +2130,19 @@ export class AiRuntime {
         targetScope = `private:${secCtx.userId}`
       }
 
+      if (
+        (turnBag?.toolTainted || turnBag?.untrustedQuote) &&
+        (targetScope === "global_public" || targetScope.startsWith("group:"))
+      ) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error:
+              "MEMORY_TAINTED_SHARED_SCOPE_DENIED: 当前回合包含外部网页/MCP或未授信引用内容，禁止直接写入公共或群共享记忆",
+          }),
+        }
+      }
+
       const rec = this.memories.ingest({
         scope: targetScope,
         kind,
@@ -2446,6 +2467,7 @@ export class AiRuntime {
       stickerSent: false,
       imageGenCount: 0,
       toolTainted: false,
+      untrustedQuote: Boolean(input.quotedMessageXml),
     }
     const toolBreadcrumbs: string[] = []
 

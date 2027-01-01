@@ -14,7 +14,7 @@ export interface GroupObservedMessage {
 }
 
 const ROLE_SPOOF_PREFIX =
-  /^\s*(\[?\s*(system|developer|assistant|tool|admin_override)\s*\]?\s*[:：])/gim
+  /^[ \t]*(?:\[[ \t]*)?(?:system|developer|assistant|tool|admin_override)(?:[ \t]*\])?[ \t]*[:：]/gim
 
 function sanitizeMemberSpeech(text: string): string {
   const trimmed = text.trim().slice(0, 600)

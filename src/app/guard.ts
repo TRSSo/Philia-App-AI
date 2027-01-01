@@ -65,7 +65,10 @@ export const guardPlugin = new createPlugin(
       }
 
       // Exclude slash/hash AI commands from ringBuffer, recap log, and slang mining!
-      if (plainText && !isAiCommandText(plainText)) {
+      const customPrefix = (
+        ctx.project as { config?: { command?: { prefix?: string } } } | undefined
+      )?.config?.command?.prefix
+      if (plainText && !isAiCommandText(plainText, customPrefix)) {
         const tsMs = (evt.time || Math.floor(Date.now() / 1000)) * 1000
         const isLikelyBot = Boolean((evt.user as { is_bot?: boolean }).is_bot)
 

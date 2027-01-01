@@ -95,7 +95,7 @@ export function createAiManagerHandles(
         userName: data?.userName ? String(data.userName) : undefined,
         personaId: data?.personaId ? String(data.personaId) : undefined,
         userText: String(data?.userText ?? ""),
-        executeLlm: data?.executeLlm !== false,
+        executeLlm: Boolean(data?.executeLlm),
       }),
 
     "ai.listGroupPolicies": async () => ({

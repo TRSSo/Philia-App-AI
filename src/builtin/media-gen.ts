@@ -1,6 +1,6 @@
 import type { ProviderConfig } from "../config.js"
 import { decodeWireBinary, inspectRasterImage } from "../media/sniff.js"
-import { safeFetch } from "../util.js"
+import { safeFetch, stripTrailingSlashes } from "../util.js"
 
 export interface ImageGenRouteConfig {
   providerId: string
@@ -23,7 +23,7 @@ export async function generateImageViaProvider(
   prompt: string,
   opts: { allowLocalhost?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<{ buffer: Buffer; mimeType: string; revisedPrompt?: string }> {
-  const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+  const cleanBase = stripTrailingSlashes(provider.baseUrl)
   const url = cleanBase.endsWith("/images/generations")
     ? cleanBase
     : `${cleanBase}/images/generations`
@@ -102,7 +102,14 @@ export function isEligibleForTtsVoice(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed || trimmed.length > 200) return false
   if (trimmed.includes("```") || /https?:\/\//i.test(trimmed)) return false
-  if (/^\s*\|.+\|\s*$/m.test(trimmed)) return false
+  if (
+    trimmed.split("\n").some(line => {
+      const s = line.trim()
+      return s.length >= 3 && s.startsWith("|") && s.endsWith("|")
+    })
+  ) {
+    return false
+  }
   return true
 }
 
@@ -112,7 +119,7 @@ export async function synthesizeTtsSpeechViaProvider(
   text: string,
   opts: { allowLocalhost?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<{ buffer: Buffer; ext: string }> {
-  const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+  const cleanBase = stripTrailingSlashes(provider.baseUrl)
   const url = cleanBase.endsWith("/audio/speech") ? cleanBase : `${cleanBase}/audio/speech`
   const format = route.responseFormat || "mp3"
   const allowLocal = Boolean(opts.allowLocalhost || provider.allowLocalhost)

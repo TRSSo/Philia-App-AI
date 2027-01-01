@@ -28,7 +28,6 @@ import {
   UserProfileStore,
 } from "../lib/index.js"
 
-
 test("PersonaSoul templates compile deterministic KV-cache-stable prompts, support group/user/global bindings, and preserve partial groupPolicies", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "philia-ai-soul-"))
   const rt = new AiRuntime({ dataDir: dir })

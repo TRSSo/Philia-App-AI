@@ -13,6 +13,21 @@ export function sha256Hex(input: string | Buffer | Uint8Array): string {
   return crypto.createHash("sha256").update(input).digest("hex")
 }
 
+export function stripTrailingSlashes(raw: string): string {
+  let end = raw.length
+  while (end > 0 && raw.charCodeAt(end - 1) === 47) {
+    end--
+  }
+  return end === raw.length ? raw : raw.slice(0, end)
+}
+
+export function extractOutermostJsonObject(raw: string): string | undefined {
+  const first = raw.indexOf("{")
+  if (first < 0) return undefined
+  const last = raw.lastIndexOf("}")
+  return last > first ? raw.slice(first, last + 1) : undefined
+}
+
 export function maskSecret(raw?: string): {
   hasApiKey: boolean
   apiKeyPreview?: string
@@ -171,11 +186,12 @@ export async function safeFetch(
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<Response> {
   const maxRedirects = init.maxRedirects ?? 0
+  const effectiveResolveDns = init.resolveDns ?? fetchImpl === globalThis.fetch
   let currentUrl = rawUrl
   for (let hop = 0; hop <= maxRedirects; hop++) {
     await validateOutboundUrl(currentUrl, {
       allowLocalhost: init.allowLocalhost,
-      resolveDns: init.resolveDns,
+      resolveDns: effectiveResolveDns,
     })
     const res = await fetchImpl(currentUrl, {
       ...init,

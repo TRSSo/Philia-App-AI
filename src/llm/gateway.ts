@@ -1,5 +1,5 @@
 import type { ProviderConfig, RoutingConfig } from "../config.js"
-import { safeFetch } from "../util.js"
+import { safeFetch, stripTrailingSlashes } from "../util.js"
 import { callAnthropicAdapter } from "./adapters/anthropic.js"
 import { callGeminiAdapter } from "./adapters/gemini.js"
 import { callOpenAiChatAdapter, callOpenAiResponsesAdapter } from "./adapters/openai.js"
@@ -323,7 +323,7 @@ export class LlmGateway {
     )
     try {
       if (provider.protocol === "gemini") {
-        const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+        const cleanBase = stripTrailingSlashes(provider.baseUrl)
         const baseWithVer = /\/v1(beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`
         const res = await safeFetch(
           `${baseWithVer}/models`,
@@ -356,7 +356,7 @@ export class LlmGateway {
       }
 
       if (provider.protocol === "anthropic") {
-        const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+        const cleanBase = stripTrailingSlashes(provider.baseUrl)
         const baseWithVer = /\/v1$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1`
         const res = await safeFetch(
           `${baseWithVer}/models`,
@@ -389,7 +389,7 @@ export class LlmGateway {
         }
       }
 
-      const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+      const cleanBase = stripTrailingSlashes(provider.baseUrl)
       const res = await safeFetch(
         `${cleanBase}/models`,
         {

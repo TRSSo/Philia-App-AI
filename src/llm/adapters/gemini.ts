@@ -1,4 +1,4 @@
-import { safeFetch } from "../../util.js"
+import { safeFetch, stripTrailingSlashes } from "../../util.js"
 import { canonicalizeTools } from "../prompt-assembler.js"
 import type {
   AdapterCallOptions,
@@ -8,13 +8,15 @@ import type {
   ToolCallItem,
 } from "../types.js"
 
-function resolveGeminiThinkingBudget(
+export function resolveGeminiThinkingBudget(
+  model: string,
   effort?: "off" | "minimal" | "low" | "medium" | "high",
 ): number | undefined {
   if (!effort) return undefined
+  if (!/gemini-(?:2\.5|3)/i.test(model)) return undefined
   switch (effort) {
     case "off":
-      return 0
+      return /pro/i.test(model) ? undefined : 0
     case "minimal":
       return 512
     case "low":
@@ -28,7 +30,7 @@ function resolveGeminiThinkingBudget(
 
 export async function callGeminiAdapter(opts: AdapterCallOptions): Promise<LlmResponse> {
   const { provider, model, request, allowLocalhost, fetchImpl } = opts
-  const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+  const cleanBase = stripTrailingSlashes(provider.baseUrl)
   const baseWithVer = /\/v1(beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`
   const url = `${baseWithVer}/models/${encodeURIComponent(model)}:generateContent`
   const tools = request.tools?.length ? canonicalizeTools(request.tools) : []
@@ -117,7 +119,7 @@ export async function callGeminiAdapter(opts: AdapterCallOptions): Promise<LlmRe
 
   const generationConfig: Record<string, unknown> = {}
   if (typeof request.temperature === "number") generationConfig.temperature = request.temperature
-  const thinkingBudget = resolveGeminiThinkingBudget(request.reasoningEffort)
+  const thinkingBudget = resolveGeminiThinkingBudget(model, request.reasoningEffort)
   if (typeof request.maxOutputTokens === "number") {
     generationConfig.maxOutputTokens =
       thinkingBudget && thinkingBudget > 0
