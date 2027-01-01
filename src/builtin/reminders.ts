@@ -1,277 +1,586 @@
-import type { AiSqliteDb } from "../storage/db.js"
-import { makeId, sanitizeOutboundText } from "../util.js"
+import type { LlmGateway } from "../llm/gateway.js";
+import type { AiSqliteDb } from "../storage/db.js";
+import { makeId, sanitizeOutboundText } from "../util.js";
 
-const MAX_TIMEOUT_MS = 2_147_483_647
-const STARTUP_GRACE_MS = 10 * 60 * 1000
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const STARTUP_GRACE_MS = 10 * 60 * 1000;
 
-export type ReminderStatus = "pending" | "fired" | "cancelled" | "expired"
+export type ReminderStatus = "pending" | "fired" | "cancelled" | "expired";
 
 export interface ReminderRecord {
-  id: string
-  scope: string
-  scene: "group" | "private"
-  targetId: string
-  creatorId: string
-  message: string
-  fireAt: number
-  status: ReminderStatus
-  createdAt: number
+	id: string;
+	scope: string;
+	scene: "group" | "private";
+	targetId: string;
+	creatorId: string;
+	message: string;
+	fireAt: number;
+	recurrence: string;
+	personaVoiced: boolean;
+	status: ReminderStatus;
+	createdAt: number;
 }
 
 interface RawReminderRow {
-  id: string
-  scope: string
-  scene: string
-  target_id: string
-  creator_id: string
-  message: string
-  fire_at: number
-  status: string
-  created_at: number
+	id: string;
+	scope: string;
+	scene: string;
+	target_id: string;
+	creator_id: string;
+	message: string;
+	fire_at: number;
+	recurrence?: string;
+	persona_voiced?: number;
+	status: string;
+	created_at: number;
 }
 
 function toReminder(row: RawReminderRow): ReminderRecord {
-  return {
-    id: row.id,
-    scope: row.scope,
-    scene: row.scene === "group" ? "group" : "private",
-    targetId: row.target_id,
-    creatorId: row.creator_id,
-    message: row.message,
-    fireAt: row.fire_at,
-    status: row.status as ReminderStatus,
-    createdAt: row.created_at,
-  }
+	return {
+		id: row.id,
+		scope: row.scope,
+		scene: row.scene === "group" ? "group" : "private",
+		targetId: row.target_id,
+		creatorId: row.creator_id,
+		message: row.message,
+		fireAt: row.fire_at,
+		recurrence: String(row.recurrence ?? ""),
+		personaVoiced:
+			row.persona_voiced === undefined ? true : Boolean(row.persona_voiced),
+		status: row.status as ReminderStatus,
+		createdAt: row.created_at,
+	};
+}
+
+export function computeNextRecurrenceMs(
+	spec: string,
+	baseNow: number,
+): number | undefined {
+	const clean = spec.trim().toLowerCase();
+	if (!clean) return undefined;
+
+	const intervalMatch = /^interval:(\d+)$/.exec(clean);
+	if (intervalMatch) {
+		const sec = Math.max(300, Math.min(30 * 86_400, Number(intervalMatch[1])));
+		return baseNow + sec * 1000;
+	}
+
+	const dailyMatch = /^daily@(\d{1,2}):(\d{2})$/.exec(clean);
+	if (dailyMatch) {
+		const hh = Math.min(23, Math.max(0, Number(dailyMatch[1])));
+		const mm = Math.min(59, Math.max(0, Number(dailyMatch[2])));
+		const next = new Date(baseNow);
+		next.setSeconds(0, 0);
+		next.setHours(hh, mm, 0, 0);
+		if (next.getTime() <= baseNow + 1000) {
+			next.setDate(next.getDate() + 1);
+		}
+		return next.getTime();
+	}
+
+	const weeklyMatch = /^weekly@([1-7]),(\d{1,2}):(\d{2})$/.exec(clean);
+	if (weeklyMatch) {
+		const targetWeekday = Number(weeklyMatch[1]) % 7;
+		const hh = Math.min(23, Math.max(0, Number(weeklyMatch[2])));
+		const mm = Math.min(59, Math.max(0, Number(weeklyMatch[3])));
+		const next = new Date(baseNow);
+		next.setHours(hh, mm, 0, 0);
+		let diff = (targetWeekday - next.getDay() + 7) % 7;
+		if (diff === 0 && next.getTime() <= baseNow + 1000) {
+			diff = 7;
+		}
+		next.setDate(next.getDate() + diff);
+		return next.getTime();
+	}
+
+	return undefined;
+}
+
+export function preservesDigitFidelity(
+	original: string,
+	rewritten: string,
+): boolean {
+	const digits = original.match(/\d+(?:[.:/-]\d+)*/g) ?? [];
+	for (const token of digits) {
+		if (!rewritten.includes(token)) return false;
+	}
+	return true;
+}
+
+export async function formatPersonaVoicedReminder(opts: {
+	message: string;
+	personaName: string;
+	personaTagline?: string;
+	delayed: boolean;
+	gateway?: LlmGateway;
+	timeoutMs?: number;
+}): Promise<string> {
+	const staticFallback = `${opts.delayed ? "⏰ [补发定时提醒] " : "⏰ [定时提醒] "}${opts.message}`;
+	if (!opts.gateway) return staticFallback;
+
+	try {
+		const timeoutMs = opts.timeoutMs ?? 4000;
+		const timeoutPromise = new Promise<null>((resolve) =>
+			setTimeout(() => resolve(null), timeoutMs),
+		);
+		const llmPromise = opts.gateway.complete({
+			tier: "auxiliary",
+			lane: "interactive",
+			reasoningEffort: "off",
+			maxOutputTokens: 120,
+			temperature: 0.5,
+			systemPrompt: `你是${opts.personaName}${opts.personaTagline ? `（${opts.personaTagline}）` : ""}。请把用户的定时提醒事项改写为一句自然、符合你说话风格但毫不拖泥带水的即时提醒（60字以内）。铁律：原提醒中的所有数字、时间、金额、编号与核心事项必须一字不差原样保留！`,
+			messages: [
+				{
+					role: "user",
+					content: `${opts.delayed ? "（系统重启补发）" : ""}提醒事项：${opts.message}`,
+				},
+			],
+		});
+
+		const res = await Promise.race([llmPromise, timeoutPromise]);
+		if (!res || res.finishReason === "length" || !res.text.trim()) {
+			return staticFallback;
+		}
+		const clean = sanitizeOutboundText(
+			res.text.trim().replace(/^["'“”]|["'“”]$/g, ""),
+		);
+		if (!clean || !preservesDigitFidelity(opts.message, clean)) {
+			return staticFallback;
+		}
+		return `⏰ ${clean}`;
+	} catch {
+		return staticFallback;
+	}
+}
+
+export function isWithinQuietHours(
+	now = Date.now(),
+	quietStartHour = 23,
+	quietEndHour = 8,
+): boolean {
+	const h = new Date(now).getHours();
+	if (quietStartHour === quietEndHour) return false;
+	if (quietStartHour > quietEndHour) {
+		return h >= quietStartHour || h < quietEndHour;
+	}
+	return h >= quietStartHour && h < quietEndHour;
+}
+
+export interface ProactivePrefRecord {
+	scope: string;
+	userId: string;
+	enabled: boolean;
+	quietStartHour: number;
+	quietEndHour: number;
+	lastProactiveAt: number;
+	updatedAt: number;
+}
+
+export class ProactivePrefsStore {
+	constructor(private readonly sqlite: AiSqliteDb) {}
+
+	get(scope: string, userId: string): ProactivePrefRecord {
+		const row = this.sqlite.db
+			.prepare("SELECT * FROM proactive_prefs WHERE scope = ? AND user_id = ?")
+			.get(scope, userId) as Record<string, any> | undefined;
+		if (!row) {
+			return {
+				scope,
+				userId,
+				enabled: false,
+				quietStartHour: 23,
+				quietEndHour: 8,
+				lastProactiveAt: 0,
+				updatedAt: 0,
+			};
+		}
+		return {
+			scope: String(row.scope),
+			userId: String(row.user_id),
+			enabled: Boolean(row.enabled),
+			quietStartHour: Number(row.quiet_start_hour ?? 23),
+			quietEndHour: Number(row.quiet_end_hour ?? 8),
+			lastProactiveAt: Number(row.last_proactive_at ?? 0),
+			updatedAt: Number(row.updated_at ?? 0),
+		};
+	}
+
+	setOptIn(input: {
+		scope: string;
+		userId: string;
+		enabled: boolean;
+		quietStartHour?: number;
+		quietEndHour?: number;
+		now?: number;
+	}): ProactivePrefRecord {
+		const now = input.now ?? Date.now();
+		const cur = this.get(input.scope, input.userId);
+		const qs = Math.max(
+			0,
+			Math.min(23, Math.trunc(input.quietStartHour ?? cur.quietStartHour)),
+		);
+		const qe = Math.max(
+			0,
+			Math.min(23, Math.trunc(input.quietEndHour ?? cur.quietEndHour)),
+		);
+		this.sqlite.db
+			.prepare(
+				`INSERT INTO proactive_prefs (
+          scope, user_id, enabled, quiet_start_hour, quiet_end_hour, last_proactive_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope, user_id) DO UPDATE SET
+          enabled = excluded.enabled,
+          quiet_start_hour = excluded.quiet_start_hour,
+          quiet_end_hour = excluded.quiet_end_hour,
+          updated_at = excluded.updated_at`,
+			)
+			.run(
+				input.scope,
+				input.userId,
+				input.enabled ? 1 : 0,
+				qs,
+				qe,
+				cur.lastProactiveAt,
+				now,
+			);
+		return this.get(input.scope, input.userId);
+	}
+
+	canSendProactiveNow(
+		scope: string,
+		userId: string,
+		now = Date.now(),
+	): boolean {
+		const pref = this.get(scope, userId);
+		if (!pref.enabled) return false;
+		if (isWithinQuietHours(now, pref.quietStartHour, pref.quietEndHour))
+			return false;
+		if (pref.lastProactiveAt > 0 && now - pref.lastProactiveAt < 6 * 3_600_000)
+			return false;
+		return true;
+	}
 }
 
 export class ReminderScheduler {
-  private timer?: ReturnType<typeof setTimeout>
-  private closed = false
-  private dispatcher?: (rec: ReminderRecord, delayed: boolean) => Promise<void>
-  private isGroupMuted?: (groupId: string) => boolean
+	private timer?: ReturnType<typeof setTimeout>;
+	private closed = false;
+	private dispatcher?: (rec: ReminderRecord, delayed: boolean) => Promise<void>;
+	private isGroupMuted?: (groupId: string) => boolean;
 
-  readonly maxActivePerUser: number
-  readonly maxActivePerGroup: number
+	readonly maxActivePerUser: number;
+	readonly maxActivePerGroup: number;
 
-  constructor(
-    private readonly sqlite: AiSqliteDb,
-    opts: {
-      maxActivePerUser?: number
-      maxActivePerGroup?: number
-      isGroupMuted?: (groupId: string) => boolean
-      dispatcher?: (rec: ReminderRecord, delayed: boolean) => Promise<void>
-    } = {},
-  ) {
-    this.maxActivePerUser = opts.maxActivePerUser ?? 5
-    this.maxActivePerGroup = opts.maxActivePerGroup ?? 20
-    this.isGroupMuted = opts.isGroupMuted
-    this.dispatcher = opts.dispatcher
-  }
+	constructor(
+		private readonly sqlite: AiSqliteDb,
+		opts: {
+			maxActivePerUser?: number;
+			maxActivePerGroup?: number;
+			isGroupMuted?: (groupId: string) => boolean;
+			dispatcher?: (rec: ReminderRecord, delayed: boolean) => Promise<void>;
+		} = {},
+	) {
+		this.maxActivePerUser = opts.maxActivePerUser ?? 5;
+		this.maxActivePerGroup = opts.maxActivePerGroup ?? 20;
+		this.isGroupMuted = opts.isGroupMuted;
+		this.dispatcher = opts.dispatcher;
+	}
 
-  bindDispatcher(fn: (rec: ReminderRecord, delayed: boolean) => Promise<void>): void {
-    this.dispatcher = fn
-    this.recoverAndRearm()
-  }
+	bindDispatcher(
+		fn: (rec: ReminderRecord, delayed: boolean) => Promise<void>,
+	): void {
+		this.dispatcher = fn;
+		this.recoverAndRearm();
+	}
 
-  recoverAndRearm(now = Date.now()): void {
-    if (this.closed) return
-    const staleCutoff = now - STARTUP_GRACE_MS
-    this.sqlite.db
-      .prepare("UPDATE reminders SET status = 'expired' WHERE status = 'pending' AND fire_at < ?")
-      .run(staleCutoff)
-    this.rearm(now)
-  }
+	recoverAndRearm(now = Date.now()): void {
+		if (this.closed) return;
+		const staleCutoff = now - STARTUP_GRACE_MS;
+		const staleRecurring = this.sqlite.db
+			.prepare(
+				"SELECT * FROM reminders WHERE status = 'pending' AND recurrence != '' AND fire_at < ?",
+			)
+			.all(staleCutoff) as unknown as RawReminderRow[];
+		for (const r of staleRecurring) {
+			const nextFire = computeNextRecurrenceMs(String(r.recurrence ?? ""), now);
+			if (nextFire) {
+				this.sqlite.db
+					.prepare("UPDATE reminders SET fire_at = ? WHERE id = ?")
+					.run(Math.trunc(nextFire), r.id);
+			}
+		}
 
-  create(input: {
-    scene: "group" | "private"
-    targetId: string
-    creatorId: string
-    message: string
-    fireAt: number
-    now?: number
-  }): ReminderRecord {
-    const now = input.now ?? Date.now()
-    const cleanMsg = sanitizeOutboundText(input.message.trim()).slice(0, 300)
-    if (!cleanMsg) {
-      throw new Error("REMINDER_EMPTY_MESSAGE: 提醒内容不能为空")
-    }
-    if (!Number.isFinite(input.fireAt) || input.fireAt < now + 5_000) {
-      throw new Error("REMINDER_TOO_SOON: 提醒触发时间必须至少晚于当前时间 5 秒")
-    }
-    if (input.fireAt > now + 365 * 86_400_000) {
-      throw new Error("REMINDER_TOO_FAR: 提醒触发时间不能超过 365 天")
-    }
+		this.sqlite.db
+			.prepare(
+				"UPDATE reminders SET status = 'expired' WHERE status = 'pending' AND recurrence = '' AND fire_at < ?",
+			)
+			.run(staleCutoff);
+		this.rearm(now);
+	}
 
-    const userCountRow = this.sqlite.db
-      .prepare("SELECT COUNT(*) AS cnt FROM reminders WHERE creator_id = ? AND status = 'pending'")
-      .get(input.creatorId) as { cnt: number } | undefined
-    if (Number(userCountRow?.cnt ?? 0) >= this.maxActivePerUser) {
-      throw new Error(
-        `REMINDER_USER_QUOTA_EXCEEDED: 每位用户最多同时保留 ${this.maxActivePerUser} 条待触发提醒`,
-      )
-    }
+	create(input: {
+		scene: "group" | "private";
+		targetId: string;
+		creatorId: string;
+		message: string;
+		fireAt?: number;
+		recurrence?: string;
+		personaVoiced?: boolean;
+		now?: number;
+	}): ReminderRecord {
+		const now = input.now ?? Date.now();
+		const cleanMsg = sanitizeOutboundText(input.message.trim()).slice(0, 300);
+		if (!cleanMsg) {
+			throw new Error("REMINDER_EMPTY_MESSAGE: 提醒内容不能为空");
+		}
 
-    if (input.scene === "group") {
-      const grpCountRow = this.sqlite.db
-        .prepare(
-          "SELECT COUNT(*) AS cnt FROM reminders WHERE scene = 'group' AND target_id = ? AND status = 'pending'",
-        )
-        .get(input.targetId) as { cnt: number } | undefined
-      if (Number(grpCountRow?.cnt ?? 0) >= this.maxActivePerGroup) {
-        throw new Error(
-          `REMINDER_GROUP_QUOTA_EXCEEDED: 单群最多同时保留 ${this.maxActivePerGroup} 条待触发提醒`,
-        )
-      }
-    }
+		const recurrence = (input.recurrence ?? "").trim();
+		let resolvedFireAt = input.fireAt;
+		if (recurrence) {
+			const nextFromSpec = computeNextRecurrenceMs(recurrence, now);
+			if (!nextFromSpec) {
+				throw new Error(
+					"REMINDER_INVALID_RECURRENCE: 周期格式仅支持 daily@HH:MM、weekly@1..7,HH:MM 或 interval:<秒数>=300>",
+				);
+			}
+			if (!Number.isFinite(resolvedFireAt)) {
+				resolvedFireAt = nextFromSpec;
+			}
+		}
 
-    const id = makeId("rmd")
-    const scope = input.scene === "group" ? `group:${input.targetId}` : `private:${input.creatorId}`
-    this.sqlite.db
-      .prepare(
-        `INSERT INTO reminders (
-          id, scope, scene, target_id, creator_id, message, fire_at, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-      )
-      .run(
-        id,
-        scope,
-        input.scene,
-        input.targetId,
-        input.creatorId,
-        cleanMsg,
-        Math.trunc(input.fireAt),
-        now,
-      )
+		if (
+			resolvedFireAt === undefined ||
+			!Number.isFinite(resolvedFireAt) ||
+			resolvedFireAt < now + 5_000
+		) {
+			throw new Error(
+				"REMINDER_TOO_SOON: 提醒触发时间必须至少晚于当前时间 5 秒",
+			);
+		}
+		if (resolvedFireAt > now + 365 * 86_400_000) {
+			throw new Error("REMINDER_TOO_FAR: 提醒触发时间不能超过 365 天");
+		}
 
-    this.rearm()
-    return this.getById(id)!
-  }
+		const userCountRow = this.sqlite.db
+			.prepare(
+				"SELECT COUNT(*) AS cnt FROM reminders WHERE creator_id = ? AND status = 'pending'",
+			)
+			.get(input.creatorId) as { cnt: number } | undefined;
+		if (Number(userCountRow?.cnt ?? 0) >= this.maxActivePerUser) {
+			throw new Error(
+				`REMINDER_USER_QUOTA_EXCEEDED: 每位用户最多同时保留 ${this.maxActivePerUser} 条待触发提醒`,
+			);
+		}
 
-  getById(id: string): ReminderRecord | undefined {
-    const row = this.sqlite.db.prepare("SELECT * FROM reminders WHERE id = ?").get(id) as
-      | RawReminderRow
-      | undefined
-    return row ? toReminder(row) : undefined
-  }
+		if (input.scene === "group") {
+			const grpCountRow = this.sqlite.db
+				.prepare(
+					"SELECT COUNT(*) AS cnt FROM reminders WHERE scene = 'group' AND target_id = ? AND status = 'pending'",
+				)
+				.get(input.targetId) as { cnt: number } | undefined;
+			if (Number(grpCountRow?.cnt ?? 0) >= this.maxActivePerGroup) {
+				throw new Error(
+					`REMINDER_GROUP_QUOTA_EXCEEDED: 单群最多同时保留 ${this.maxActivePerGroup} 条待触发提醒`,
+				);
+			}
+		}
 
-  list(
-    filter: { scope?: string; status?: string; creatorId?: string; limit?: number } = {},
-  ): ReminderRecord[] {
-    const clauses: string[] = []
-    const params: Array<string | number> = []
-    if (filter.scope) {
-      clauses.push("scope = ?")
-      params.push(filter.scope)
-    }
-    if (filter.status) {
-      clauses.push("status = ?")
-      params.push(filter.status)
-    }
-    if (filter.creatorId) {
-      clauses.push("creator_id = ?")
-      params.push(filter.creatorId)
-    }
-    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""
-    const limit = Math.max(1, Math.min(200, filter.limit ?? 100))
-    const rows = this.sqlite.db
-      .prepare(`SELECT * FROM reminders ${whereSql} ORDER BY fire_at ASC LIMIT ?`)
-      .all(...params, limit) as unknown as RawReminderRow[]
-    return rows.map(toReminder)
-  }
+		const id = makeId("rmd");
+		const scope =
+			input.scene === "group"
+				? `group:${input.targetId}`
+				: `private:${input.creatorId}`;
+		this.sqlite.db
+			.prepare(
+				`INSERT INTO reminders (
+          id, scope, scene, target_id, creator_id, message, fire_at,
+          recurrence, persona_voiced, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+			)
+			.run(
+				id,
+				scope,
+				input.scene,
+				input.targetId,
+				input.creatorId,
+				cleanMsg,
+				Math.trunc(resolvedFireAt),
+				recurrence,
+				input.personaVoiced === false ? 0 : 1,
+				now,
+			);
 
-  cancel(
-    id: string,
-    opts: { callerId?: string; isAdmin?: boolean } = {},
-  ): { ok: boolean; error?: string } {
-    const rec = this.getById(id)
-    if (!rec) return { ok: false, error: "REMINDER_NOT_FOUND" }
-    if (!opts.isAdmin && opts.callerId && rec.creatorId !== opts.callerId) {
-      return { ok: false, error: "REMINDER_FORBIDDEN: 仅创建者或管理员可取消该提醒" }
-    }
-    const res = this.sqlite.db
-      .prepare("UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
-      .run(id)
-    this.rearm()
-    return { ok: Number(res.changes) > 0 }
-  }
+		this.rearm();
+		return this.getById(id)!;
+	}
 
-  delete(id: string): boolean {
-    const res = this.sqlite.db.prepare("DELETE FROM reminders WHERE id = ?").run(id)
-    this.rearm()
-    return Number(res.changes) > 0
-  }
+	getById(id: string): ReminderRecord | undefined {
+		const row = this.sqlite.db
+			.prepare("SELECT * FROM reminders WHERE id = ?")
+			.get(id) as RawReminderRow | undefined;
+		return row ? toReminder(row) : undefined;
+	}
 
-  countPending(): number {
-    const row = this.sqlite.db
-      .prepare("SELECT COUNT(*) AS cnt FROM reminders WHERE status = 'pending'")
-      .get() as { cnt: number } | undefined
-    return Number(row?.cnt ?? 0)
-  }
+	list(
+		filter: {
+			scope?: string;
+			status?: string;
+			creatorId?: string;
+			limit?: number;
+		} = {},
+	): ReminderRecord[] {
+		const clauses: string[] = [];
+		const params: Array<string | number> = [];
+		if (filter.scope) {
+			clauses.push("scope = ?");
+			params.push(filter.scope);
+		}
+		if (filter.status) {
+			clauses.push("status = ?");
+			params.push(filter.status);
+		}
+		if (filter.creatorId) {
+			clauses.push("creator_id = ?");
+			params.push(filter.creatorId);
+		}
+		const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+		const limit = Math.max(1, Math.min(200, filter.limit ?? 100));
+		const rows = this.sqlite.db
+			.prepare(
+				`SELECT * FROM reminders ${whereSql} ORDER BY fire_at ASC LIMIT ?`,
+			)
+			.all(...params, limit) as unknown as RawReminderRow[];
+		return rows.map(toReminder);
+	}
 
-  private rearm(now = Date.now()): void {
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = undefined
-    }
-    if (this.closed) return
+	cancel(
+		id: string,
+		opts: { callerId?: string; isAdmin?: boolean } = {},
+	): { ok: boolean; error?: string } {
+		const rec = this.getById(id);
+		if (!rec) return { ok: false, error: "REMINDER_NOT_FOUND" };
+		if (!opts.isAdmin && opts.callerId && rec.creatorId !== opts.callerId) {
+			return {
+				ok: false,
+				error: "REMINDER_FORBIDDEN: 仅创建者或管理员可取消该提醒",
+			};
+		}
+		const res = this.sqlite.db
+			.prepare(
+				"UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+			)
+			.run(id);
+		this.rearm();
+		return { ok: Number(res.changes) > 0 };
+	}
 
-    const nextRow = this.sqlite.db
-      .prepare("SELECT * FROM reminders WHERE status = 'pending' ORDER BY fire_at ASC LIMIT 1")
-      .get() as RawReminderRow | undefined
-    if (!nextRow) return
+	delete(id: string): boolean {
+		const res = this.sqlite.db
+			.prepare("DELETE FROM reminders WHERE id = ?")
+			.run(id);
+		this.rearm();
+		return Number(res.changes) > 0;
+	}
 
-    const rawDelay = nextRow.fire_at - now
-    const clampedDelay = Math.min(Math.max(1, rawDelay), MAX_TIMEOUT_MS)
-    this.timer = setTimeout(() => {
-      void this.tick()
-    }, clampedDelay)
-    this.timer.unref?.()
-  }
+	countPending(): number {
+		const row = this.sqlite.db
+			.prepare("SELECT COUNT(*) AS cnt FROM reminders WHERE status = 'pending'")
+			.get() as { cnt: number } | undefined;
+		return Number(row?.cnt ?? 0);
+	}
 
-  async tick(now = Date.now()): Promise<number> {
-    if (this.closed) return 0
-    const dueRows = this.sqlite.db
-      .prepare(
-        "SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= ? ORDER BY fire_at ASC LIMIT 25",
-      )
-      .all(now) as unknown as RawReminderRow[]
+	private rearm(now = Date.now()): void {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+		if (this.closed) return;
 
-    let firedCount = 0
-    for (const row of dueRows) {
-      const rec = toReminder(row)
-      if (rec.scene === "group" && this.isGroupMuted?.(rec.targetId)) {
-        this.sqlite.db
-          .prepare("UPDATE reminders SET status = 'expired' WHERE id = ? AND status = 'pending'")
-          .run(rec.id)
-        continue
-      }
-      const claim = this.sqlite.db
-        .prepare("UPDATE reminders SET status = 'fired' WHERE id = ? AND status = 'pending'")
-        .run(rec.id)
-      if (Number(claim.changes) !== 1) continue
+		const nextRow = this.sqlite.db
+			.prepare(
+				"SELECT * FROM reminders WHERE status = 'pending' ORDER BY fire_at ASC LIMIT 1",
+			)
+			.get() as RawReminderRow | undefined;
+		if (!nextRow) return;
 
-      firedCount++
-      const delayed = now - rec.fireAt > 60_000
-      if (this.dispatcher) {
-        await this.dispatcher(
-          {
-            ...rec,
-            message: sanitizeOutboundText(rec.message),
-          },
-          delayed,
-        ).catch(() => {})
-      }
-    }
+		const rawDelay = nextRow.fire_at - now;
+		const clampedDelay = Math.min(Math.max(1, rawDelay), MAX_TIMEOUT_MS);
+		this.timer = setTimeout(() => {
+			void this.tick();
+		}, clampedDelay);
+		this.timer.unref?.();
+	}
 
-    this.rearm()
-    return firedCount
-  }
+	async tick(now = Date.now()): Promise<number> {
+		if (this.closed) return 0;
+		const dueRows = this.sqlite.db
+			.prepare(
+				"SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= ? ORDER BY fire_at ASC LIMIT 25",
+			)
+			.all(now) as unknown as RawReminderRow[];
 
-  close(): void {
-    this.closed = true
-    if (this.timer) {
-      clearTimeout(this.timer)
-      this.timer = undefined
-    }
-  }
+		let firedCount = 0;
+		for (const row of dueRows) {
+			const rec = toReminder(row);
+			const nextRecurringAt = rec.recurrence
+				? computeNextRecurrenceMs(rec.recurrence, Math.max(now, rec.fireAt))
+				: undefined;
+
+			if (rec.scene === "group" && this.isGroupMuted?.(rec.targetId)) {
+				if (nextRecurringAt) {
+					this.sqlite.db
+						.prepare(
+							"UPDATE reminders SET fire_at = ? WHERE id = ? AND status = 'pending'",
+						)
+						.run(Math.trunc(nextRecurringAt), rec.id);
+				} else {
+					this.sqlite.db
+						.prepare(
+							"UPDATE reminders SET status = 'expired' WHERE id = ? AND status = 'pending'",
+						)
+						.run(rec.id);
+				}
+				continue;
+			}
+
+			if (nextRecurringAt) {
+				const claim = this.sqlite.db
+					.prepare(
+						"UPDATE reminders SET fire_at = ? WHERE id = ? AND status = 'pending' AND fire_at <= ?",
+					)
+					.run(Math.trunc(nextRecurringAt), rec.id, now);
+				if (Number(claim.changes) !== 1) continue;
+			} else {
+				const claim = this.sqlite.db
+					.prepare(
+						"UPDATE reminders SET status = 'fired' WHERE id = ? AND status = 'pending'",
+					)
+					.run(rec.id);
+				if (Number(claim.changes) !== 1) continue;
+			}
+
+			firedCount++;
+			const delayed = now - rec.fireAt > 60_000;
+			if (this.dispatcher) {
+				await this.dispatcher(
+					{
+						...rec,
+						message: sanitizeOutboundText(rec.message),
+					},
+					delayed,
+				).catch(() => {});
+			}
+		}
+
+		this.rearm(now);
+		return firedCount;
+	}
+
+	close(): void {
+		this.closed = true;
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+	}
 }
