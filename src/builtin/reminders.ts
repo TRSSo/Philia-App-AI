@@ -5,7 +5,7 @@ import { makeId, sanitizeOutboundText } from "../util.js"
 const MAX_TIMEOUT_MS = 2_147_483_647
 const STARTUP_GRACE_MS = 10 * 60 * 1000
 
-export type ReminderStatus = "pending" | "fired" | "cancelled" | "expired"
+export type ReminderStatus = "pending" | "fired" | "cancelled" | "expired" | "failed"
 
 export interface ReminderRecord {
   id: string
@@ -19,6 +19,9 @@ export interface ReminderRecord {
   personaVoiced: boolean
   status: ReminderStatus
   createdAt: number
+  deliveringUntil?: number
+  attempts?: number
+  lastError?: string
 }
 
 interface RawReminderRow {
@@ -33,6 +36,9 @@ interface RawReminderRow {
   persona_voiced?: number
   status: string
   created_at: number
+  delivering_until?: number
+  attempts?: number
+  last_error?: string
 }
 
 function toReminder(row: RawReminderRow): ReminderRecord {
@@ -48,6 +54,9 @@ function toReminder(row: RawReminderRow): ReminderRecord {
     personaVoiced: row.persona_voiced === undefined ? true : Boolean(row.persona_voiced),
     status: row.status as ReminderStatus,
     createdAt: row.created_at,
+    deliveringUntil: Number(row.delivering_until ?? 0),
+    attempts: Number(row.attempts ?? 0),
+    lastError: String(row.last_error ?? ""),
   }
 }
 
@@ -239,20 +248,48 @@ export class ReminderScheduler {
 
   readonly maxActivePerUser: number
   readonly maxActivePerGroup: number
+  readonly leaseMs: number
+  readonly retryBaseMs: number
+  readonly maxAttempts: number
 
   constructor(
     private readonly sqlite: AiSqliteDb,
     opts: {
       maxActivePerUser?: number
       maxActivePerGroup?: number
+      leaseMs?: number
+      retryBaseMs?: number
+      maxAttempts?: number
       isGroupMuted?: (groupId: string) => boolean
       dispatcher?: (rec: ReminderRecord, delayed: boolean) => Promise<void>
     } = {},
   ) {
     this.maxActivePerUser = opts.maxActivePerUser ?? 5
     this.maxActivePerGroup = opts.maxActivePerGroup ?? 20
+    this.leaseMs = Math.max(100, opts.leaseMs ?? 60_000)
+    this.retryBaseMs = Math.max(100, opts.retryBaseMs ?? 15_000)
+    this.maxAttempts = Math.max(1, opts.maxAttempts ?? 8)
     this.isGroupMuted = opts.isGroupMuted
     this.dispatcher = opts.dispatcher
+    this.ensureSchema()
+  }
+
+  private ensureSchema(): void {
+    const cols = this.sqlite.db.prepare("PRAGMA table_info(reminders)").all() as Array<{
+      name?: string
+    }>
+    const names = new Set(cols.map(c => String(c.name ?? "")))
+    if (!names.has("delivering_until")) {
+      this.sqlite.db.exec(
+        "ALTER TABLE reminders ADD COLUMN delivering_until INTEGER NOT NULL DEFAULT 0",
+      )
+    }
+    if (!names.has("attempts")) {
+      this.sqlite.db.exec("ALTER TABLE reminders ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    }
+    if (!names.has("last_error")) {
+      this.sqlite.db.exec("ALTER TABLE reminders ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+    }
   }
 
   bindDispatcher(fn: (rec: ReminderRecord, delayed: boolean) => Promise<void>): void {
@@ -265,21 +302,21 @@ export class ReminderScheduler {
     const staleCutoff = now - STARTUP_GRACE_MS
     const staleRecurring = this.sqlite.db
       .prepare(
-        "SELECT * FROM reminders WHERE status = 'pending' AND recurrence != '' AND fire_at < ?",
+        "SELECT * FROM reminders WHERE status = 'pending' AND recurrence != '' AND fire_at < ? AND attempts = 0",
       )
       .all(staleCutoff) as unknown as RawReminderRow[]
     for (const r of staleRecurring) {
       const nextFire = computeNextRecurrenceMs(String(r.recurrence ?? ""), now)
       if (nextFire) {
         this.sqlite.db
-          .prepare("UPDATE reminders SET fire_at = ? WHERE id = ?")
+          .prepare("UPDATE reminders SET fire_at = ?, delivering_until = 0 WHERE id = ?")
           .run(Math.trunc(nextFire), r.id)
       }
     }
 
     this.sqlite.db
       .prepare(
-        "UPDATE reminders SET status = 'expired' WHERE status = 'pending' AND recurrence = '' AND fire_at < ?",
+        "UPDATE reminders SET status = 'expired' WHERE status = 'pending' AND recurrence = '' AND fire_at < ? AND attempts = 0",
       )
       .run(staleCutoff)
     this.rearm(now)
@@ -408,14 +445,25 @@ export class ReminderScheduler {
 
   cancel(
     id: string,
-    opts: { callerId?: string; isAdmin?: boolean } = {},
+    opts: {
+      callerId?: string
+      isAdmin?: boolean
+      callerScope?: string
+      isGlobalAdmin?: boolean
+    } = {},
   ): { ok: boolean; error?: string } {
     const rec = this.getById(id)
     if (!rec) return { ok: false, error: "REMINDER_NOT_FOUND" }
-    if (!opts.isAdmin && opts.callerId && rec.creatorId !== opts.callerId) {
+    const isCreator = Boolean(opts.callerId && rec.creatorId === opts.callerId)
+    const isGlobalAdmin = Boolean(opts.isGlobalAdmin)
+    const isSameScopeAdmin = Boolean(
+      opts.isAdmin && opts.callerScope && rec.scope === opts.callerScope,
+    )
+    const isLegacyAdmin = Boolean(opts.isAdmin && opts.callerScope === undefined)
+    if (!isGlobalAdmin && !isLegacyAdmin && !isCreator && !isSameScopeAdmin) {
       return {
         ok: false,
-        error: "REMINDER_FORBIDDEN: 仅创建者或管理员可取消该提醒",
+        error: "REMINDER_FORBIDDEN: 仅创建者、全局管理员或同会话管理员可取消该提醒",
       }
     }
     const res = this.sqlite.db
@@ -446,11 +494,14 @@ export class ReminderScheduler {
     if (this.closed) return
 
     const nextRow = this.sqlite.db
-      .prepare("SELECT * FROM reminders WHERE status = 'pending' ORDER BY fire_at ASC LIMIT 1")
+      .prepare(
+        "SELECT * FROM reminders WHERE status = 'pending' ORDER BY MAX(fire_at, delivering_until) ASC LIMIT 1",
+      )
       .get() as RawReminderRow | undefined
     if (!nextRow) return
 
-    const rawDelay = nextRow.fire_at - now
+    const nextDue = Math.max(Number(nextRow.fire_at), Number(nextRow.delivering_until ?? 0))
+    const rawDelay = nextDue - now
     const clampedDelay = Math.min(Math.max(1, rawDelay), MAX_TIMEOUT_MS)
     this.timer = setTimeout(() => {
       void this.tick()
@@ -459,12 +510,12 @@ export class ReminderScheduler {
   }
 
   async tick(now = Date.now()): Promise<number> {
-    if (this.closed) return 0
+    if (this.closed || !this.dispatcher) return 0
     const dueRows = this.sqlite.db
       .prepare(
-        "SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= ? ORDER BY fire_at ASC LIMIT 25",
+        "SELECT * FROM reminders WHERE status = 'pending' AND fire_at <= ? AND delivering_until <= ? ORDER BY fire_at ASC LIMIT 25",
       )
-      .all(now) as unknown as RawReminderRow[]
+      .all(now, now) as unknown as RawReminderRow[]
 
     let firedCount = 0
     for (const row of dueRows) {
@@ -476,40 +527,79 @@ export class ReminderScheduler {
       if (rec.scene === "group" && this.isGroupMuted?.(rec.targetId)) {
         if (nextRecurringAt) {
           this.sqlite.db
-            .prepare("UPDATE reminders SET fire_at = ? WHERE id = ? AND status = 'pending'")
+            .prepare(
+              "UPDATE reminders SET fire_at = ?, delivering_until = 0, attempts = 0, last_error = '' WHERE id = ? AND status = 'pending'",
+            )
             .run(Math.trunc(nextRecurringAt), rec.id)
         } else {
           this.sqlite.db
-            .prepare("UPDATE reminders SET status = 'expired' WHERE id = ? AND status = 'pending'")
+            .prepare(
+              "UPDATE reminders SET status = 'expired', delivering_until = 0 WHERE id = ? AND status = 'pending'",
+            )
             .run(rec.id)
         }
         continue
       }
 
-      if (nextRecurringAt) {
-        const claim = this.sqlite.db
-          .prepare(
-            "UPDATE reminders SET fire_at = ? WHERE id = ? AND status = 'pending' AND fire_at <= ?",
-          )
-          .run(Math.trunc(nextRecurringAt), rec.id, now)
-        if (Number(claim.changes) !== 1) continue
-      } else {
-        const claim = this.sqlite.db
-          .prepare("UPDATE reminders SET status = 'fired' WHERE id = ? AND status = 'pending'")
-          .run(rec.id)
-        if (Number(claim.changes) !== 1) continue
-      }
+      const leaseUntil = now + this.leaseMs
+      const claim = this.sqlite.db
+        .prepare(
+          "UPDATE reminders SET delivering_until = ? WHERE id = ? AND status = 'pending' AND delivering_until <= ?",
+        )
+        .run(Math.trunc(leaseUntil), rec.id, now)
+      if (Number(claim.changes) !== 1) continue
 
-      firedCount++
       const delayed = now - rec.fireAt > 60_000
-      if (this.dispatcher) {
+      try {
         await this.dispatcher(
           {
             ...rec,
             message: sanitizeOutboundText(rec.message),
           },
           delayed,
-        ).catch(() => {})
+        )
+        if (nextRecurringAt) {
+          this.sqlite.db
+            .prepare(
+              "UPDATE reminders SET fire_at = ?, delivering_until = 0, attempts = 0, last_error = '' WHERE id = ? AND status = 'pending'",
+            )
+            .run(Math.trunc(nextRecurringAt), rec.id)
+        } else {
+          this.sqlite.db
+            .prepare(
+              "UPDATE reminders SET status = 'fired', delivering_until = 0, attempts = 0, last_error = '' WHERE id = ? AND status = 'pending'",
+            )
+            .run(rec.id)
+        }
+        firedCount++
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        const nextAttempts = Number(rec.attempts ?? 0) + 1
+        console.warn(
+          `[Philia-App-AI] reminder delivery failed (${rec.id}, attempt ${nextAttempts}/${this.maxAttempts}): ${message}`,
+        )
+        if (nextAttempts >= this.maxAttempts) {
+          if (nextRecurringAt) {
+            this.sqlite.db
+              .prepare(
+                "UPDATE reminders SET fire_at = ?, delivering_until = 0, attempts = 0, last_error = ? WHERE id = ? AND status = 'pending'",
+              )
+              .run(Math.trunc(nextRecurringAt), message.slice(0, 500), rec.id)
+          } else {
+            this.sqlite.db
+              .prepare(
+                "UPDATE reminders SET status = 'failed', delivering_until = 0, attempts = ?, last_error = ? WHERE id = ? AND status = 'pending'",
+              )
+              .run(nextAttempts, message.slice(0, 500), rec.id)
+          }
+        } else {
+          const backoffMs = Math.min(30 * 60_000, this.retryBaseMs * 2 ** (nextAttempts - 1))
+          this.sqlite.db
+            .prepare(
+              "UPDATE reminders SET delivering_until = ?, attempts = ?, last_error = ? WHERE id = ? AND status = 'pending'",
+            )
+            .run(Math.trunc(now + backoffMs), nextAttempts, message.slice(0, 500), rec.id)
+        }
       }
     }
 

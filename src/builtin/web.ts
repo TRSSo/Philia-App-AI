@@ -1,4 +1,4 @@
-import { stripTrailingSlashes, validateOutboundUrl } from "../util.js"
+import { pinnedHttpFetch, stripTrailingSlashes, validateOutboundUrl } from "../util.js"
 
 export type WebSearchProviderKind = "auto" | "searxng" | "tavily" | "brave" | "jina" | "exa"
 
@@ -201,28 +201,41 @@ export async function fetchTextWithCap(
   const timeoutMs = Math.max(2000, Math.min(30_000, opts.timeoutMs ?? 12_000))
   const maxRedirects = Math.max(0, Math.min(5, opts.maxRedirects ?? 3))
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const usePinned =
+    (!opts.fetchImpl || opts.fetchImpl === globalThis.fetch) && opts.resolveDns !== false
   const effectiveResolveDns =
     opts.resolveDns ?? (!opts.fetchImpl || opts.fetchImpl === globalThis.fetch)
   const deadline = Date.now() + timeoutMs
 
   let currentUrl = rawUrl
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    await validateOutboundUrl(currentUrl, {
-      allowLocalhost: opts.allowLocalhost,
-      resolveDns: effectiveResolveDns,
-    })
     const remainingMs = Math.max(500, deadline - Date.now())
-    const res = await fetchFn(currentUrl, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(remainingMs),
-      headers: {
-        "user-agent":
-          "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
-        accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9",
-        ...opts.headers,
-      },
-    })
+    const reqHeaders = {
+      "user-agent":
+        "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+      accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9",
+      ...opts.headers,
+    }
+    const res = usePinned
+      ? await pinnedHttpFetch(currentUrl, {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(remainingMs),
+          headers: reqHeaders,
+          allowLocalhost: opts.allowLocalhost,
+        })
+      : await (async () => {
+          await validateOutboundUrl(currentUrl, {
+            allowLocalhost: opts.allowLocalhost,
+            resolveDns: effectiveResolveDns,
+          })
+          return fetchFn(currentUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(remainingMs),
+            headers: reqHeaders,
+          })
+        })()
 
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {})

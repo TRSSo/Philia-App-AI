@@ -89,6 +89,7 @@ export interface ExecutionSecurityContext {
   userId: string
   userName?: string
   callerRole: RoleLevel
+  isGlobalAdmin?: boolean
   tainted: boolean
   enabledDelegates?: string[]
   enabledSkills?: string[]

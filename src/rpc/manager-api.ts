@@ -286,6 +286,7 @@ export function createAiManagerHandles(
         approve: Boolean(data?.approve),
         resolverId: String(data?.resolverId ?? "webui_admin"),
         resolverRole: normalizeRole(String(data?.resolverRole ?? "owner")),
+        isGlobalAdmin: true,
       }),
 
     "ai.listTraces": async (data: any) => ({

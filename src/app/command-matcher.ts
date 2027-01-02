@@ -44,6 +44,39 @@ export function resolveEffectiveUserRole(ctx: {
   return normalizeRole(ctx.event?.user?.role)
 }
 
+export function resolveCallerAuthority(ctx: {
+  project?: {
+    config?: {
+      permission?: {
+        owners?: Array<string | number>
+        admins?: Array<string | number>
+      }
+    }
+  }
+  event: { scene?: string; group?: { id?: string }; user?: { id?: string; role?: string } }
+}): {
+  callerId: string
+  callerRole: RoleLevel
+  isGlobalAdmin: boolean
+  callerScope: string
+} {
+  const callerId = String(ctx.event?.user?.id ?? "")
+  const perm = ctx.project?.config?.permission
+  const isOwner = Boolean(callerId && perm?.owners?.map(String).includes(callerId))
+  const isConfiguredAdmin = Boolean(callerId && perm?.admins?.map(String).includes(callerId))
+  const isGlobalAdmin = isOwner || isConfiguredAdmin
+  const callerRole: RoleLevel = isOwner
+    ? "owner"
+    : isConfiguredAdmin
+      ? "admin"
+      : normalizeRole(ctx.event?.user?.role)
+  const callerScope =
+    ctx.event?.scene === "group" && ctx.event?.group?.id
+      ? `group:${ctx.event.group.id}`
+      : `private:${callerId}`
+  return { callerId, callerRole, isGlobalAdmin, callerScope }
+}
+
 export interface CommandReplyContext {
   reply: (msg: Message.Message) => Promise<unknown>
   self: { id: string; name: string }
@@ -83,8 +116,8 @@ export async function tryHandleAiCommand(
   if (/^\/(?:approve|reject)(?=$|\s)/i.test(trimmed)) {
     const isApprove = /^\/approve/i.test(trimmed)
     const rest = trimmed.replace(/^\/(?:approve|reject)\s*/i, "").trim()
-    const callerRole = resolveEffectiveUserRole(ctx)
-    if (roleRank(callerRole) < roleRank("admin")) {
+    const auth = resolveCallerAuthority(ctx)
+    if (roleRank(auth.callerRole) < roleRank("admin")) {
       await ctx.reply("权限不足：审批操作仅限管理员或群主执行。")
       return true
     }
@@ -96,8 +129,10 @@ export async function tryHandleAiCommand(
     const res = await rt.security.resolveApproval({
       id,
       approve: isApprove,
-      resolverId: ctx.event.user.id,
-      resolverRole: callerRole,
+      resolverId: auth.callerId,
+      resolverRole: auth.callerRole,
+      callerScope: auth.callerScope,
+      isGlobalAdmin: auth.isGlobalAdmin,
     })
     if (!res.ok) {
       await ctx.reply(`${isApprove ? "审批" : "拒绝"}失败：${res.error}`)

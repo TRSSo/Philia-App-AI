@@ -313,6 +313,8 @@ export class DualGateSecurityManager {
     approve: boolean
     resolverId: string
     resolverRole: RoleLevel
+    callerScope?: string
+    isGlobalAdmin?: boolean
     fromNoticeCallback?: boolean
     now?: number
   }): Promise<{ ok: boolean; error?: string; approval?: ApprovalRecord }> {
@@ -325,6 +327,9 @@ export class DualGateSecurityManager {
         error: `APPROVAL_ALREADY_${current.status.toUpperCase()}`,
         approval: current,
       }
+    }
+    if (opts.callerScope && !opts.isGlobalAdmin && current.scope !== opts.callerScope) {
+      return { ok: false, error: "APPROVAL_SCOPE_DENIED" }
     }
     if (roleRank(opts.resolverRole) < roleRank(current.requiredRole)) {
       return { ok: false, error: "APPROVAL_ROLE_DENIED" }

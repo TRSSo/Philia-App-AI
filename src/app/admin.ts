@@ -1,7 +1,7 @@
 import { createPlugin, type } from "philia/plugin"
 import { roleRank } from "../capability/types.js"
 import { getActiveAiRuntime } from "../runtime.js"
-import { resolveEffectiveUserRole } from "./command-matcher.js"
+import { resolveCallerAuthority, resolveEffectiveUserRole } from "./command-matcher.js"
 
 export const adminPlugin = new createPlugin(
   "ai-admin",
@@ -18,12 +18,14 @@ export const adminPlugin = new createPlugin(
         await ctx.reply("用法：/approve <审批单号>")
         return
       }
-      const resolverRole = resolveEffectiveUserRole(ctx)
+      const authority = resolveCallerAuthority(ctx)
       const res = await rt.security.resolveApproval({
         id,
         approve: true,
-        resolverId: ctx.event.user.id,
-        resolverRole,
+        resolverId: authority.callerId,
+        resolverRole: authority.callerRole,
+        callerScope: authority.callerScope,
+        isGlobalAdmin: authority.isGlobalAdmin,
       })
       if (!res.ok) {
         await ctx.reply(`审批失败：${res.error}`)
@@ -43,12 +45,14 @@ export const adminPlugin = new createPlugin(
         await ctx.reply("用法：/reject <审批单号>")
         return
       }
-      const resolverRole = resolveEffectiveUserRole(ctx)
+      const authority = resolveCallerAuthority(ctx)
       const res = await rt.security.resolveApproval({
         id,
         approve: false,
-        resolverId: ctx.event.user.id,
-        resolverRole,
+        resolverId: authority.callerId,
+        resolverRole: authority.callerRole,
+        callerScope: authority.callerScope,
+        isGlobalAdmin: authority.isGlobalAdmin,
       })
       if (!res.ok) {
         await ctx.reply(`拒绝操作失败：${res.error}`)

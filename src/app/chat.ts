@@ -6,7 +6,7 @@ import type { PlannedDelivery } from "../media/delivery.js"
 import { decodeWireBinary, sniffRasterImageMime } from "../media/sniff.js"
 import { type AiRuntime, getActiveAiRuntime } from "../runtime.js"
 import { escapeXmlText } from "../util.js"
-import { isAiCommandText, resolveEffectiveUserRole, tryHandleAiCommand } from "./command-matcher.js"
+import { isAiCommandText, resolveCallerAuthority, tryHandleAiCommand } from "./command-matcher.js"
 
 export interface InspectedInboundMessage {
   mentionedSelf: boolean
@@ -359,7 +359,7 @@ export const chatPlugin = new createPlugin(
   const isGroup = evt.scene === "group" && Boolean(evt.group)
   const groupId = isGroup ? evt.group!.id : undefined
   const policy = groupId ? rt.getGroupPolicy(groupId) : undefined
-  const effectiveRole = resolveEffectiveUserRole(ctx)
+  const authority = resolveCallerAuthority(ctx)
 
   // Opt-in passive sticker learning on non-triggered group meme traffic
   if (
@@ -480,7 +480,8 @@ export const chatPlugin = new createPlugin(
       groupId,
       userId: evt.user.id,
       userName: evt.user.name,
-      userRole: effectiveRole,
+      userRole: authority.callerRole,
+      isGlobalAdmin: authority.isGlobalAdmin,
       userText: coalesced.mergedText,
       sourceMessageId: firstMsgId,
       quotedMessageXml: mergedQuotedXml || undefined,

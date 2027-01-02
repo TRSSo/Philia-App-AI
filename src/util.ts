@@ -1,6 +1,9 @@
 import crypto from "node:crypto"
 import dns from "node:dns/promises"
+import http from "node:http"
+import https from "node:https"
 import net from "node:net"
+import { Readable } from "node:stream"
 import { ulid } from "ulid"
 
 export const SECRET_MASK = "••••••••"
@@ -176,33 +179,227 @@ export async function validateOutboundUrl(
   return parsed
 }
 
+export type OutboundLookupFn = (
+  hostname: string,
+  opts: { all: true; verbatim?: boolean },
+) => Promise<Array<{ address: string; family: number }>>
+
+export function createSafeOutboundLookup(
+  opts: { allowLocalhost?: boolean; lookupFn?: OutboundLookupFn } = {},
+) {
+  const allowLoopback = Boolean(opts.allowLocalhost)
+  const lookupFn =
+    opts.lookupFn ??
+    ((hostname: string, lookupOpts: { all: true; verbatim?: boolean }) =>
+      dns.lookup(hostname, { all: true, verbatim: lookupOpts.verbatim ?? true }))
+
+  return (
+    hostname: string,
+    lookupOpts: { family?: number; all?: boolean; verbatim?: boolean } | ((...args: any[]) => void),
+    cb?: (...args: any[]) => void,
+  ) => {
+    const callback = typeof lookupOpts === "function" ? lookupOpts : cb
+    if (!callback) return
+    const options = typeof lookupOpts === "object" && lookupOpts ? lookupOpts : {}
+    const cleanHost = hostname.replace(/^\[|\]$/g, "").toLowerCase()
+
+    if (!cleanHost || BLOCKED_HOSTNAMES.has(cleanHost) || cleanHost.endsWith(".internal")) {
+      callback(new Error(`SSRF_BLOCKED_HOST: 禁止访问内部主机 ${cleanHost}`))
+      return
+    }
+
+    if (cleanHost === "localhost" || cleanHost.endsWith(".localhost")) {
+      if (!allowLoopback) {
+        callback(new Error("SSRF_BLOCKED_LOOPBACK: 当前策略禁止访问 localhost"))
+        return
+      }
+      if (options.all) {
+        callback(null, [{ address: "127.0.0.1", family: 4 }])
+      } else {
+        callback(null, "127.0.0.1", 4)
+      }
+      return
+    }
+
+    if (net.isIP(cleanHost)) {
+      if (isPrivateOrReservedIp(cleanHost, allowLoopback)) {
+        callback(new Error(`SSRF_BLOCKED_IP: 禁止访问内网或保留地址 ${cleanHost}`))
+        return
+      }
+      const family = net.isIPv6(cleanHost) ? 6 : 4
+      if (options.all) {
+        callback(null, [{ address: cleanHost, family }])
+      } else {
+        callback(null, cleanHost, family)
+      }
+      return
+    }
+
+    void lookupFn(cleanHost, { all: true, verbatim: options.verbatim ?? true })
+      .then(records => {
+        if (!records.length) {
+          callback(new Error(`DNS_LOOKUP_EMPTY: 无法解析域名 ${cleanHost}`))
+          return
+        }
+        for (const rec of records) {
+          if (isPrivateOrReservedIp(rec.address, allowLoopback)) {
+            callback(
+              new Error(`SSRF_BLOCKED_DNS_IP: 域名 ${cleanHost} 解析到受限地址 ${rec.address}`),
+            )
+            return
+          }
+        }
+        const preferred =
+          options.family === 4 || options.family === 6
+            ? records.filter(r => r.family === options.family)
+            : records
+        const selected = preferred[0] ?? records[0]
+        if (options.all) {
+          callback(null, preferred.length ? preferred : records)
+        } else {
+          callback(null, selected.address, selected.family)
+        }
+      })
+      .catch(err => {
+        callback(err instanceof Error ? err : new Error(String(err)))
+      })
+  }
+}
+
+export async function pinnedHttpFetch(
+  rawUrl: string,
+  init: RequestInit & {
+    allowLocalhost?: boolean
+    lookupFn?: OutboundLookupFn
+  } = {},
+): Promise<Response> {
+  const parsed = await validateOutboundUrl(rawUrl, {
+    allowLocalhost: init.allowLocalhost,
+    resolveDns: false,
+  })
+  const isHttps = parsed.protocol === "https:"
+  const transport = isHttps ? https : http
+  const method = (init.method ?? "GET").toUpperCase()
+  const headersObj: Record<string, string> = {}
+  const incoming = new Headers(init.headers)
+  incoming.forEach((value, key) => {
+    headersObj[key] = value
+  })
+  if (!Object.keys(headersObj).some(k => k.toLowerCase() === "host")) {
+    headersObj.host = parsed.host
+  }
+
+  let bodyBuf: Buffer | undefined
+  if (init.body !== undefined && init.body !== null) {
+    if (typeof init.body === "string") {
+      bodyBuf = Buffer.from(init.body, "utf8")
+    } else if (init.body instanceof Uint8Array) {
+      bodyBuf = Buffer.from(init.body)
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(init.body)
+    } else if (Buffer.isBuffer(init.body)) {
+      bodyBuf = init.body
+    } else {
+      bodyBuf = Buffer.from(await new Response(init.body).arrayBuffer())
+    }
+    if (!Object.keys(headersObj).some(k => k.toLowerCase() === "content-length")) {
+      headersObj["content-length"] = String(bodyBuf.byteLength)
+    }
+  }
+
+  const lookup = createSafeOutboundLookup({
+    allowLocalhost: init.allowLocalhost,
+    lookupFn: init.lookupFn,
+  })
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "")
+  const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname,
+        port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: headersObj,
+        agent: false,
+        lookup: lookup as any,
+        ...(isHttps && !net.isIP(hostname) ? { servername: hostname } : {}),
+        signal: init.signal ?? undefined,
+      },
+      res => {
+        const respHeaders = new Headers()
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item)
+          } else {
+            respHeaders.set(k, v)
+          }
+        }
+        const status = res.statusCode ?? 200
+        const isNullBody = status === 204 || status === 205 || status === 304 || method === "HEAD"
+        const webBody = isNullBody ? null : (Readable.toWeb(res) as unknown as ReadableStream)
+        resolve(
+          new Response(webBody, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: respHeaders,
+          }),
+        )
+      },
+    )
+
+    req.once("error", err => {
+      reject(err)
+    })
+
+    if (bodyBuf) {
+      req.write(bodyBuf)
+    }
+    req.end()
+  })
+}
+
 export async function safeFetch(
   rawUrl: string,
   init: RequestInit & {
     allowLocalhost?: boolean
     maxRedirects?: number
     resolveDns?: boolean
+    lookupFn?: OutboundLookupFn
   } = {},
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<Response> {
   const maxRedirects = init.maxRedirects ?? 0
+  const usePinned = fetchImpl === globalThis.fetch && init.resolveDns !== false
   const effectiveResolveDns = init.resolveDns ?? fetchImpl === globalThis.fetch
   let currentUrl = rawUrl
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    await validateOutboundUrl(currentUrl, {
-      allowLocalhost: init.allowLocalhost,
-      resolveDns: effectiveResolveDns,
-    })
-    const res = await fetchImpl(currentUrl, {
-      ...init,
-      redirect: "manual",
-    })
+    const res = usePinned
+      ? await pinnedHttpFetch(currentUrl, {
+          ...init,
+          redirect: "manual",
+        })
+      : await (async () => {
+          await validateOutboundUrl(currentUrl, {
+            allowLocalhost: init.allowLocalhost,
+            resolveDns: effectiveResolveDns,
+          })
+          return fetchImpl(currentUrl, {
+            ...init,
+            redirect: "manual",
+          })
+        })()
     if (res.status >= 300 && res.status < 400) {
       if (hop >= maxRedirects) {
+        await res.body?.cancel().catch(() => {})
         throw new Error(`SSRF_REDIRECT_BLOCKED: 重定向被拦截 (HTTP ${res.status})`)
       }
       const loc = res.headers.get("location")
       if (!loc) return res
+      await res.body?.cancel().catch(() => {})
       currentUrl = new URL(loc, currentUrl).toString()
       continue
     }

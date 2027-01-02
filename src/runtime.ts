@@ -326,7 +326,9 @@ export class AiRuntime {
       isGroupMuted: gid => this.loopBreaker.isMuted(gid),
       dispatcher: async (rec, delayed) => {
         const ctx = this.getImplContexts()[0]
-        if (!ctx?.api?.sendMsg) return
+        if (!ctx?.api?.sendMsg) {
+          throw new Error("No active Impl sendMsg endpoint available")
+        }
         const persona = this.resolveActivePersona({
           scene: rec.scene,
           groupId: rec.scene === "group" ? rec.targetId : undefined,
@@ -1596,6 +1598,8 @@ export class AiRuntime {
         const cancelled = this.reminders.cancel(rmdId, {
           callerId: effectiveCtx.userId,
           isAdmin: roleRank(effectiveCtx.callerRole) >= roleRank("admin"),
+          callerScope: scopeKey,
+          isGlobalAdmin: Boolean(effectiveCtx.isGlobalAdmin),
         })
         return { output: JSON.stringify(cancelled) }
       }
@@ -2339,6 +2343,7 @@ export class AiRuntime {
     userId: string
     userName?: string
     userRole?: string
+    isGlobalAdmin?: boolean
     userText: string
     sourceMessageId?: string
     quotedMessageXml?: string
@@ -2458,6 +2463,7 @@ export class AiRuntime {
       userId: input.userId,
       userName: input.userName,
       callerRole,
+      isGlobalAdmin: Boolean(input.isGlobalAdmin),
       tainted: Boolean(groupDeltaXml || input.quotedMessageXml),
       enabledDelegates: policy?.enabledDelegates,
       enabledSkills: policy?.enabledSkills,
