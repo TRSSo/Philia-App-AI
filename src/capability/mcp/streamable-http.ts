@@ -148,7 +148,9 @@ export class McpStreamableHttpClient {
           serverId: cfg.id,
           name: String(t.name),
           description: String(t.description ?? ""),
-          inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object" },
+          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {
+            type: "object",
+          },
         })
       }
       cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined
@@ -163,7 +165,10 @@ export class McpStreamableHttpClient {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<string> {
-    const res = await this.rpc(cfg, "tools/call", { name: toolName, arguments: args })
+    const res = await this.rpc(cfg, "tools/call", {
+      name: toolName,
+      arguments: args,
+    })
     if (Array.isArray(res?.content)) {
       return res.content
         .map((c: any) => (typeof c?.text === "string" ? c.text : JSON.stringify(c)))

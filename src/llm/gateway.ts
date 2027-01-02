@@ -1,8 +1,9 @@
 import type { ProviderConfig, RoutingConfig } from "../config.js"
-import { safeFetch } from "../util.js"
+import { safeFetch, stripTrailingSlashes } from "../util.js"
 import { callAnthropicAdapter } from "./adapters/anthropic.js"
 import { callGeminiAdapter } from "./adapters/gemini.js"
 import { callOpenAiChatAdapter, callOpenAiResponsesAdapter } from "./adapters/openai.js"
+import { extractInlineThinking } from "./thinking.js"
 import type { AdapterCallOptions, LlmLane, LlmRequest, LlmResponse } from "./types.js"
 
 function hasToolMedia(req: LlmRequest): boolean {
@@ -16,6 +17,14 @@ function stripToolMedia(req: LlmRequest): LlmRequest {
       m.role === "tool" && m.media?.length ? { ...m, media: undefined } : m,
     ),
   }
+}
+
+export function shouldCooldownProviderOnError(errMessage: string): boolean {
+  // Client parameter errors (HTTP 400 / 404 / 422) should NOT cool down the whole provider for 60s
+  if (/_HTTP_(400|404|409|413|422)\b/.test(errMessage)) {
+    return false
+  }
+  return true
 }
 
 class AsyncSemaphore {
@@ -108,7 +117,11 @@ export class LlmGateway {
     this.cooldowns.delete(providerId)
   }
 
-  getActiveCounts(): { interactive: number; background: number; cooldownCount: number } {
+  getActiveCounts(): {
+    interactive: number
+    background: number
+    cooldownCount: number
+  } {
     const now = Date.now()
     let cooldownCount = 0
     for (const [id] of this.cooldowns) {
@@ -119,6 +132,20 @@ export class LlmGateway {
       background: this.backgroundSem.activeCount,
       cooldownCount,
     }
+  }
+
+  resolvePrimaryTargetForTier(
+    tier: LlmRequest["tier"],
+  ): { providerId: string; model: string } | undefined {
+    const cands = this.resolveCandidates({
+      tier,
+      systemPrompt: "",
+      messages: [],
+    })
+    if (cands.length === 0) return undefined
+    const now = Date.now()
+    const ready = cands.find(c => !this.getCooldown(c.provider.id, now)) ?? cands[0]
+    return { providerId: ready.provider.id, model: ready.model }
   }
 
   private resolveCandidates(req: LlmRequest): Array<{ provider: ProviderConfig; model: string }> {
@@ -173,15 +200,45 @@ export class LlmGateway {
   }
 
   private normalizeCompletion(res: LlmResponse): LlmResponse {
+    const inline = extractInlineThinking(res.text)
+    const mergedThinking =
+      res.thinking || inline.extractedThinking
+        ? {
+            ...res.thinking,
+            text:
+              [res.thinking?.text, inline.extractedThinking].filter(Boolean).join("\n\n") ||
+              undefined,
+          }
+        : undefined
+
+    const cleanText = inline.cleanText
+    const thinkingExhausted = Boolean(
+      res.finishReason === "length" &&
+        !cleanText &&
+        res.toolCalls.length === 0 &&
+        (inline.hadUnclosedThink ||
+          Boolean(mergedThinking?.text || mergedThinking?.reasoningContent) ||
+          (res.usage?.reasoningTokens ?? 0) > 0),
+    )
+
     if (res.truncatedToolCall || (res.finishReason === "length" && res.toolCalls.length > 0)) {
       return {
         ...res,
+        text: cleanText,
+        ...(mergedThinking ? { thinking: mergedThinking } : {}),
         toolCalls: [],
         finishReason: "length",
         truncatedToolCall: true,
+        thinkingExhausted,
       }
     }
-    return res
+
+    return {
+      ...res,
+      text: cleanText,
+      ...(mergedThinking ? { thinking: mergedThinking } : {}),
+      thinkingExhausted,
+    }
   }
 
   async complete(req: LlmRequest): Promise<LlmResponse> {
@@ -200,7 +257,7 @@ export class LlmGateway {
         maxOutputTokens:
           req.maxOutputTokens ??
           tierCfg?.maxOutputTokens ??
-          (req.tier === "auxiliary" ? 256 : 2048),
+          (req.tier === "auxiliary" ? 512 : 4096),
         reasoningEffort:
           req.reasoningEffort ??
           tierCfg?.reasoningEffort ??
@@ -238,7 +295,7 @@ export class LlmGateway {
             } catch {}
           }
           errors.push(`${cand.provider.id}(${cand.model}): ${msg}`)
-          if (!req.signal?.aborted) {
+          if (!req.signal?.aborted && shouldCooldownProviderOnError(msg)) {
             this.cooldowns.set(cand.provider.id, {
               untilMs: Date.now() + this.routing.cooldownMs,
               reason: msg.slice(0, 180),
@@ -254,14 +311,19 @@ export class LlmGateway {
   async probeProvider(
     provider: ProviderConfig,
     opts: { allowLocalhost?: boolean } = {},
-  ): Promise<{ ok: boolean; latencyMs: number; models: string[]; error?: string }> {
+  ): Promise<{
+    ok: boolean
+    latencyMs: number
+    models: string[]
+    error?: string
+  }> {
     const start = Date.now()
     const allowLocal = Boolean(
       this.allowLocalhostGlobal || opts.allowLocalhost || provider.allowLocalhost,
     )
     try {
       if (provider.protocol === "gemini") {
-        const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+        const cleanBase = stripTrailingSlashes(provider.baseUrl)
         const baseWithVer = /\/v1(beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`
         const res = await safeFetch(
           `${baseWithVer}/models`,
@@ -294,7 +356,7 @@ export class LlmGateway {
       }
 
       if (provider.protocol === "anthropic") {
-        const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+        const cleanBase = stripTrailingSlashes(provider.baseUrl)
         const baseWithVer = /\/v1$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1`
         const res = await safeFetch(
           `${baseWithVer}/models`,
@@ -327,7 +389,7 @@ export class LlmGateway {
         }
       }
 
-      const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+      const cleanBase = stripTrailingSlashes(provider.baseUrl)
       const res = await safeFetch(
         `${cleanBase}/models`,
         {

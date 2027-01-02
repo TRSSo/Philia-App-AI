@@ -1,4 +1,4 @@
-import { validateOutboundUrl } from "../util.js"
+import { pinnedHttpFetch, stripTrailingSlashes, validateOutboundUrl } from "../util.js"
 
 export type WebSearchProviderKind = "auto" | "searxng" | "tavily" | "brave" | "jina" | "exa"
 
@@ -186,6 +186,7 @@ export async function fetchTextWithCap(
     timeoutMs?: number
     maxRedirects?: number
     allowLocalhost?: boolean
+    resolveDns?: boolean
     headers?: Record<string, string>
     fetchImpl?: typeof fetch
   } = {},
@@ -200,23 +201,41 @@ export async function fetchTextWithCap(
   const timeoutMs = Math.max(2000, Math.min(30_000, opts.timeoutMs ?? 12_000))
   const maxRedirects = Math.max(0, Math.min(5, opts.maxRedirects ?? 3))
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const usePinned =
+    (!opts.fetchImpl || opts.fetchImpl === globalThis.fetch) && opts.resolveDns !== false
+  const effectiveResolveDns =
+    opts.resolveDns ?? (!opts.fetchImpl || opts.fetchImpl === globalThis.fetch)
   const deadline = Date.now() + timeoutMs
 
   let currentUrl = rawUrl
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    await validateOutboundUrl(currentUrl, { allowLocalhost: opts.allowLocalhost })
     const remainingMs = Math.max(500, deadline - Date.now())
-    const res = await fetchFn(currentUrl, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(remainingMs),
-      headers: {
-        "user-agent":
-          "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
-        accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9",
-        ...opts.headers,
-      },
-    })
+    const reqHeaders = {
+      "user-agent":
+        "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+      accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9",
+      ...opts.headers,
+    }
+    const res = usePinned
+      ? await pinnedHttpFetch(currentUrl, {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(remainingMs),
+          headers: reqHeaders,
+          allowLocalhost: opts.allowLocalhost,
+        })
+      : await (async () => {
+          await validateOutboundUrl(currentUrl, {
+            allowLocalhost: opts.allowLocalhost,
+            resolveDns: effectiveResolveDns,
+          })
+          return fetchFn(currentUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(remainingMs),
+            headers: reqHeaders,
+          })
+        })()
 
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {})
@@ -241,7 +260,13 @@ export async function fetchTextWithCap(
     }
 
     if (!res.body) {
-      return { finalUrl: currentUrl, contentType, text: "", truncated: false, byteLength: 0 }
+      return {
+        finalUrl: currentUrl,
+        contentType,
+        text: "",
+        truncated: false,
+        byteLength: 0,
+      }
     }
 
     const reader = res.body.getReader()
@@ -321,7 +346,7 @@ function parseDdgHtmlResults(html: string): WebSearchResultItem[] {
 export async function runBuiltinWebSearch(
   query: string,
   cfg: BuiltinWebSearchConfig,
-  opts: { allowLocalhost?: boolean; fetchImpl?: typeof fetch } = {},
+  opts: { allowLocalhost?: boolean; resolveDns?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<{
   provider: string
   fallbackUsed: boolean
@@ -330,6 +355,8 @@ export async function runBuiltinWebSearch(
   const q = query.trim()
   if (!q) return { provider: cfg.provider, fallbackUsed: false, results: [] }
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const effectiveResolveDns =
+    opts.resolveDns ?? (!opts.fetchImpl || opts.fetchImpl === globalThis.fetch)
   const maxResults = Math.max(1, Math.min(10, cfg.maxResults || 5))
   const commonHeaders = {
     "user-agent":
@@ -356,9 +383,12 @@ export async function runBuiltinWebSearch(
   }
 
   if (cfg.provider === "searxng" && cfg.endpointUrl) {
-    const base = cfg.endpointUrl.replace(/\/+$/, "")
+    const base = stripTrailingSlashes(cfg.endpointUrl)
     const target = `${base}/search?q=${encodeURIComponent(q)}&format=json`
-    await validateOutboundUrl(target, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(target, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const res = await fetchFn(target, {
       method: "GET",
       signal: AbortSignal.timeout(10_000),
@@ -383,12 +413,19 @@ export async function runBuiltinWebSearch(
       source: "searxng",
       publishedAt: r.publishedDate ? String(r.publishedDate) : undefined,
     }))
-    return { provider: "searxng", fallbackUsed: false, results: dedupeAndCap(mapped) }
+    return {
+      provider: "searxng",
+      fallbackUsed: false,
+      results: dedupeAndCap(mapped),
+    }
   }
 
   if (cfg.provider === "tavily" && cfg.apiKey) {
     const target = cfg.endpointUrl?.trim() || "https://api.tavily.com/search"
-    await validateOutboundUrl(target, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(target, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const res = await fetchFn(target, {
       method: "POST",
       signal: AbortSignal.timeout(12_000),
@@ -397,7 +434,11 @@ export async function runBuiltinWebSearch(
         "content-type": "application/json",
         authorization: `Bearer ${cfg.apiKey}`,
       },
-      body: JSON.stringify({ query: q, max_results: maxResults, search_depth: "basic" }),
+      body: JSON.stringify({
+        query: q,
+        max_results: maxResults,
+        search_depth: "basic",
+      }),
     })
     if (!res.ok) throw new Error(`TAVILY_HTTP_${res.status}`)
     const json = (await res.json()) as { results?: Array<Record<string, any>> }
@@ -408,13 +449,20 @@ export async function runBuiltinWebSearch(
       source: "tavily",
       publishedAt: r.published_date ? String(r.published_date) : undefined,
     }))
-    return { provider: "tavily", fallbackUsed: false, results: dedupeAndCap(mapped) }
+    return {
+      provider: "tavily",
+      fallbackUsed: false,
+      results: dedupeAndCap(mapped),
+    }
   }
 
   if (cfg.provider === "brave" && cfg.apiKey) {
     const base = cfg.endpointUrl?.trim() || "https://api.search.brave.com/res/v1/web/search"
     const target = `${base}?q=${encodeURIComponent(q)}&count=${maxResults}`
-    await validateOutboundUrl(target, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(target, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const res = await fetchFn(target, {
       method: "GET",
       signal: AbortSignal.timeout(10_000),
@@ -425,20 +473,29 @@ export async function runBuiltinWebSearch(
       },
     })
     if (!res.ok) throw new Error(`BRAVE_HTTP_${res.status}`)
-    const json = (await res.json()) as { web?: { results?: Array<Record<string, any>> } }
+    const json = (await res.json()) as {
+      web?: { results?: Array<Record<string, any>> }
+    }
     const mapped: WebSearchResultItem[] = (json.web?.results ?? []).map(r => ({
       title: String(r.title ?? ""),
       url: String(r.url ?? ""),
       snippet: String(r.description ?? ""),
       source: "brave",
     }))
-    return { provider: "brave", fallbackUsed: false, results: dedupeAndCap(mapped) }
+    return {
+      provider: "brave",
+      fallbackUsed: false,
+      results: dedupeAndCap(mapped),
+    }
   }
 
   if (cfg.provider === "jina") {
-    const base = (cfg.endpointUrl?.trim() || "https://s.jina.ai").replace(/\/+$/, "")
+    const base = stripTrailingSlashes(cfg.endpointUrl?.trim() || "https://s.jina.ai")
     const target = `${base}/${encodeURIComponent(q)}`
-    await validateOutboundUrl(target, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(target, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const res = await fetchFn(target, {
       method: "GET",
       signal: AbortSignal.timeout(12_000),
@@ -456,12 +513,19 @@ export async function runBuiltinWebSearch(
       snippet: String(r.description ?? r.content ?? ""),
       source: "jina",
     }))
-    return { provider: "jina", fallbackUsed: false, results: dedupeAndCap(mapped) }
+    return {
+      provider: "jina",
+      fallbackUsed: false,
+      results: dedupeAndCap(mapped),
+    }
   }
 
   if (cfg.provider === "exa" && cfg.apiKey) {
     const target = cfg.endpointUrl?.trim() || "https://api.exa.ai/search"
-    await validateOutboundUrl(target, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(target, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const res = await fetchFn(target, {
       method: "POST",
       signal: AbortSignal.timeout(12_000),
@@ -486,13 +550,20 @@ export async function runBuiltinWebSearch(
       source: "exa",
       publishedAt: r.publishedDate ? String(r.publishedDate) : undefined,
     }))
-    return { provider: "exa", fallbackUsed: false, results: dedupeAndCap(mapped) }
+    return {
+      provider: "exa",
+      fallbackUsed: false,
+      results: dedupeAndCap(mapped),
+    }
   }
 
   // Zero-key default tier: DuckDuckGo HTML SERP -> MediaWiki OpenSearch JSON fallback
   try {
     const ddgUrl = cfg.endpointUrl?.trim() || "https://html.duckduckgo.com/html/"
-    await validateOutboundUrl(ddgUrl, { allowLocalhost: opts.allowLocalhost })
+    await validateOutboundUrl(ddgUrl, {
+      allowLocalhost: opts.allowLocalhost,
+      resolveDns: effectiveResolveDns,
+    })
     const ddgRes = await fetchFn(ddgUrl, {
       method: "POST",
       signal: AbortSignal.timeout(8_000),
@@ -514,7 +585,10 @@ export async function runBuiltinWebSearch(
   const hasCjk = /[\u4e00-\u9fff]/.test(q)
   const wikiHost = hasCjk ? "https://zh.wikipedia.org" : "https://en.wikipedia.org"
   const wikiUrl = `${wikiHost}/w/api.php?action=opensearch&namespace=0&limit=${maxResults}&format=json&search=${encodeURIComponent(q)}`
-  await validateOutboundUrl(wikiUrl, { allowLocalhost: opts.allowLocalhost })
+  await validateOutboundUrl(wikiUrl, {
+    allowLocalhost: opts.allowLocalhost,
+    resolveDns: effectiveResolveDns,
+  })
   const wikiRes = await fetchFn(wikiUrl, {
     method: "GET",
     signal: AbortSignal.timeout(8_000),

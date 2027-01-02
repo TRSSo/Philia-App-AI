@@ -1,6 +1,7 @@
 import { createPlugin, type } from "philia/plugin"
-import { normalizeRole } from "../capability/types.js"
+import { roleRank } from "../capability/types.js"
 import { getActiveAiRuntime } from "../runtime.js"
+import { resolveCallerAuthority, resolveEffectiveUserRole } from "./command-matcher.js"
 
 export const adminPlugin = new createPlugin(
   "ai-admin",
@@ -17,12 +18,14 @@ export const adminPlugin = new createPlugin(
         await ctx.reply("用法：/approve <审批单号>")
         return
       }
-      const role = normalizeRole((ctx.event.user as { role?: string }).role ?? "admin")
+      const authority = resolveCallerAuthority(ctx)
       const res = await rt.security.resolveApproval({
         id,
         approve: true,
-        resolverId: ctx.event.user.id,
-        resolverRole: role === "member" ? "admin" : role,
+        resolverId: authority.callerId,
+        resolverRole: authority.callerRole,
+        callerScope: authority.callerScope,
+        isGlobalAdmin: authority.isGlobalAdmin,
       })
       if (!res.ok) {
         await ctx.reply(`审批失败：${res.error}`)
@@ -42,12 +45,14 @@ export const adminPlugin = new createPlugin(
         await ctx.reply("用法：/reject <审批单号>")
         return
       }
-      const role = normalizeRole((ctx.event.user as { role?: string }).role ?? "admin")
+      const authority = resolveCallerAuthority(ctx)
       const res = await rt.security.resolveApproval({
         id,
         approve: false,
-        resolverId: ctx.event.user.id,
-        resolverRole: role === "member" ? "admin" : role,
+        resolverId: authority.callerId,
+        resolverRole: authority.callerRole,
+        callerScope: authority.callerScope,
+        isGlobalAdmin: authority.isGlobalAdmin,
       })
       if (!res.ok) {
         await ctx.reply(`拒绝操作失败：${res.error}`)
@@ -60,11 +65,25 @@ export const adminPlugin = new createPlugin(
   .command("ai.clear", async ctx => {
     const rt = getActiveAiRuntime()
     if (!rt) return
-    const key =
-      ctx.event.scene === "group" && ctx.event.group
-        ? `group:${ctx.event.group.id}`
-        : `private:${ctx.event.user.id}`
-    rt.clearSessionHistory(key)
+    if (ctx.event.scene === "group" && ctx.event.group) {
+      const callerRole = resolveEffectiveUserRole(ctx)
+      if (roleRank(callerRole) < roleRank("admin")) {
+        await ctx.reply("权限不足：重置本群共享会话上下文需要群管理员或群主权限。")
+        return
+      }
+      const gid = ctx.event.group.id
+      rt.debouncer.cancelByPrefix(`group:${gid}:`)
+      rt.memoryLifecycle.cancelPending(`group:${gid}`)
+      rt.memoryLifecycle.cancelPending(`user_in_group:${gid}:`)
+      rt.followUpTracker.clearGroup(gid)
+      rt.clearSessionHistory(`group:${gid}`)
+      await ctx.reply("当前会话上下文已重置。")
+      return
+    }
+    const uid = ctx.event.user.id
+    rt.debouncer.cancelByPrefix(`private:${uid}`)
+    rt.memoryLifecycle.cancelPending(`private:${uid}`, uid)
+    rt.clearSessionHistory(`private:${uid}`)
     await ctx.reply("当前会话上下文已重置。")
   })
   .tool<{ text: string; maxLength?: number }, { summary: string }>(

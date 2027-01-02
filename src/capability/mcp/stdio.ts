@@ -73,7 +73,11 @@ class StdioSession {
   private nextId = 1
   private pending = new Map<
     number,
-    { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+    {
+      resolve: (v: any) => void
+      reject: (e: Error) => void
+      timer: NodeJS.Timeout
+    }
   >()
   private initPromise?: Promise<void>
   cachedTools: McpToolItem[] = []
@@ -170,7 +174,9 @@ class StdioSession {
           serverId: this.cfg.id,
           name: String(t.name),
           description: String(t.description ?? ""),
-          inputSchema: (t.inputSchema as Record<string, unknown>) ?? { type: "object" },
+          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {
+            type: "object",
+          },
         })
       }
       cursor = typeof res?.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined

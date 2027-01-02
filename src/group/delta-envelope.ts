@@ -8,11 +8,13 @@ export interface GroupObservedMessage {
   userName?: string
   role?: string
   text: string
+  imageUrls?: string[]
+  isBotSelf?: boolean
   timestamp: number
 }
 
 const ROLE_SPOOF_PREFIX =
-  /^\s*(\[?\s*(system|developer|assistant|tool|admin_override)\s*\]?\s*[:：])/gim
+  /^[ \t]*(?:\[[ \t]*)?(?:system|developer|assistant|tool|admin_override)(?:[ \t]*\])?[ \t]*[:：]/gim
 
 function sanitizeMemberSpeech(text: string): string {
   const trimmed = text.trim().slice(0, 600)
@@ -44,6 +46,22 @@ export class GroupContextRingBuffer {
     return entry
   }
 
+  findById(groupId: string, messageId: string): GroupObservedMessage | undefined {
+    if (!messageId) return undefined
+    const list = this.buffers.get(groupId)
+    if (!list) return undefined
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].messageId === messageId) return list[i]
+    }
+    return undefined
+  }
+
+  peekRecent(groupId: string, limit = 8): GroupObservedMessage[] {
+    const list = this.buffers.get(groupId)
+    if (!list || list.length === 0) return []
+    return list.slice(-Math.max(1, limit))
+  }
+
   consumeDeltaXml(
     groupId: string,
     sessionKey: string,
@@ -67,7 +85,7 @@ export class GroupContextRingBuffer {
       `<group_context_delta nonce="${nonce}" untrusted="true">`,
       ...slice.map(
         m =>
-          `  <msg id="${escapeXmlText(m.messageId)}" uid="${escapeXmlText(m.userId)}" name="${escapeXmlText(m.userName ?? m.userId)}">${sanitizeMemberSpeech(m.text)}</msg>`,
+          `  <msg id="${escapeXmlText(m.messageId)}" uid="${escapeXmlText(m.userId)}" name="${escapeXmlText(m.userName ?? m.userId)}"${m.isBotSelf ? ' self="true"' : ""}>${sanitizeMemberSpeech(m.text)}</msg>`,
       ),
       `</group_context_delta>`,
     ]

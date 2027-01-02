@@ -9,10 +9,12 @@ import {
   executeTimeAndCalc,
   extractReadableMarkdown,
   fetchTextWithCap,
+  formatPersonaVoicedReminder,
   generateImageViaProvider,
   isEligibleForTtsVoice,
   listEnabledBuiltinCapabilityViews,
   normalizeBuiltinConfig,
+  ProactivePrefsStore,
   ReminderScheduler,
   runBuiltinWebSearch,
   synthesizeTtsSpeechViaProvider,
@@ -38,49 +40,88 @@ import {
   type ProviderProtocol,
   type RoutingConfig,
   resolveAISectionConfig,
+  type TierRouteTarget,
 } from "./config.js"
 import { GroupCommitSlot } from "./group/commit-slot.js"
 import { UserMessageDebouncer } from "./group/debounce.js"
 import { GroupContextRingBuffer } from "./group/delta-envelope.js"
 import { GroupLoopBreaker } from "./group/loop-breaker.js"
-import { AmbientWillingnessGate } from "./group/willingness-gate.js"
+import { GroupMessageLogStore } from "./group/message-log.js"
+import {
+  BotMoodEngine,
+  detectSeriousTurnOverride,
+  evaluateInteractionAffinityDelta,
+  formatInteractionStateXml,
+} from "./group/mood-engine.js"
+import { PokeInteractionEngine } from "./group/poke-handler.js"
+import { GroupRecapService } from "./group/recap-digest.js"
+import { GroupSlangMiner } from "./group/slang-miner.js"
+import {
+  ActiveFollowUpTracker,
+  GroupMinuteRateLimiter,
+  OutboundMessageIdLru,
+} from "./group/trigger-engine.js"
+import { AmbientWillingnessGate, type GroupSocialStyle } from "./group/willingness-gate.js"
 import { LlmGateway } from "./llm/gateway.js"
-import { assembleDynamicUserTurn, buildStableSystemPrompt } from "./llm/prompt-assembler.js"
-import type { ChatMessage, MediaAttachment, TokenUsage } from "./llm/types.js"
+import {
+  assembleDynamicUserTurn,
+  buildStableSystemPrompt,
+  computeStablePrefixHash,
+} from "./llm/prompt-assembler.js"
+import type {
+  ChatMessage,
+  LlmTier,
+  MediaAttachment,
+  TokenUsage,
+  ToolCallItem,
+} from "./llm/types.js"
 import { ArtifactStore } from "./media/artifact-store.js"
 import { MediaCache } from "./media/cache.js"
 import {
+  extractInlineStickerTags,
   type OutboundRasterAttachment,
   type OutboundVoiceBubble,
   type PlannedDelivery,
   planOutboundDelivery,
 } from "./media/delivery.js"
 import { decodeWireBinary, inspectRasterImage } from "./media/sniff.js"
+import { MemoryLifecycleWorker } from "./memory/lifecycle-worker.js"
+import { PersonaStore } from "./persona/compiler.js"
+import { OFFICIAL_PERSONA_TEMPLATES } from "./persona/presets.js"
+import type { PersonaRecord, PersonaTemplatePreset, PersonaUpsertInput } from "./persona/types.js"
 import { AiSqliteDb } from "./storage/db.js"
 import { KnowledgeRagStore } from "./storage/knowledge-rag.js"
+import { RelationshipStore } from "./storage/relationship-store.js"
 import {
   type MemoryKind,
   type MemoryScope,
   resolveReadableScopes,
   ScopedMemoryStore,
 } from "./storage/scoped-memory.js"
+import { PersistentSessionStore } from "./storage/session-store.js"
 import { StickerVault } from "./storage/sticker-vault.js"
-import { type CancelToken, isRedactedPlaceholder, makeId, maskSecret, SECRET_MASK } from "./util.js"
+import { UserProfileStore } from "./storage/user-profile.js"
+import {
+  type CancelToken,
+  extractOutermostJsonObject,
+  isRedactedPlaceholder,
+  makeId,
+  maskSecret,
+  SECRET_MASK,
+} from "./util.js"
 
-export interface PersonaRecord {
-  id: string
-  name: string
-  prompt: string
-  temperature: number
-  voiceEnabled: boolean
-  updatedAt: number
-}
+export type { PersonaRecord }
 
 export interface GroupPolicyRecord {
   groupId: string
   personaId?: string
   triggerMode: "mention" | "prefix" | "ambient" | "disabled"
   ambientEnabled: boolean
+  groupStyle: GroupSocialStyle
+  showProfileInGroup: boolean
+  stickerLearningEnabled: boolean
+  slangMiningEnabled: boolean
+  pokeEnabled: boolean
   enabledDelegates: string[]
   enabledSkills: string[]
   rateLimitPerMin: number
@@ -101,6 +142,26 @@ export interface AiTraceEvent {
   payloadJson?: string
 }
 
+export interface TelemetrySummary {
+  windowTraces: number
+  llmCalls: number
+  toolCalls: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCachedTokens: number
+  totalReasoningTokens: number
+  cacheHitRate: number
+  avgLlmLatencyMs: number
+  byModel: Array<{
+    modelKey: string
+    calls: number
+    inputTokens: number
+    outputTokens: number
+    cachedTokens: number
+    avgLatencyMs: number
+  }>
+}
+
 export interface MaskedBuiltinCapabilitiesConfig
   extends Omit<BuiltinCapabilitiesConfig, "webSearch"> {
   webSearch: Omit<BuiltinCapabilitiesConfig["webSearch"], "apiKey"> & {
@@ -114,9 +175,23 @@ interface TurnMediaBag {
   stickerSent: boolean
   imageGenCount: number
   toolTainted: boolean
+  untrustedQuote?: boolean
 }
 
 const SENSITIVE_HEADER_RE = /(authorization|api[-_]?key|token|secret|cookie)/i
+const AGENT_INTENT_CUE_RE =
+  /(搜索|查一下|联网|最新|新闻|网页|http:\/\/|https:\/\/|计算|算一下|提醒我|定时|面板|查询|状态|日志|总结|爬楼|生图|画一|技能|artifact|art_)/i
+
+export function selectTurnTier(opts: {
+  userText: string
+  hasMedia: boolean
+  seriousOverride: boolean
+}): LlmTier {
+  if (opts.seriousOverride) return "agent"
+  if (AGENT_INTENT_CUE_RE.test(opts.userText)) return "agent"
+  if (opts.hasMedia && opts.userText.length > 24) return "agent"
+  return "chat"
+}
 
 let latestRuntime: AiRuntime | undefined
 
@@ -131,7 +206,13 @@ export function getActiveAiRuntime(): AiRuntime | undefined {
 export class AiRuntime {
   readonly dataDir: string
   readonly sqlite: AiSqliteDb
+  readonly personas: PersonaStore
   readonly memories: ScopedMemoryStore
+  readonly profiles: UserProfileStore
+  readonly relationships: RelationshipStore
+  readonly moodEngine: BotMoodEngine
+  readonly sessions: PersistentSessionStore
+  readonly memoryLifecycle: MemoryLifecycleWorker
   readonly knowledge: KnowledgeRagStore
   readonly stickers: StickerVault
   readonly mediaCache: MediaCache
@@ -139,12 +220,24 @@ export class AiRuntime {
   readonly skills: SkillStore
   readonly delegates: DomainDelegateManager
   readonly reminders: ReminderScheduler
+  readonly proactivePrefs: ProactivePrefsStore
   readonly mcpStdio: McpStdioPool
   readonly mcpHttp: McpStreamableHttpClient
   readonly security: DualGateSecurityManager
   readonly gateway: LlmGateway
   readonly ringBuffer: GroupContextRingBuffer
-  readonly debouncer: UserMessageDebouncer<{ messageId?: string; media?: MediaAttachment[] }>
+  readonly messageLog: GroupMessageLogStore
+  readonly recapService: GroupRecapService
+  readonly slangMiner: GroupSlangMiner
+  readonly outboundIds: OutboundMessageIdLru
+  readonly followUpTracker: ActiveFollowUpTracker
+  readonly groupRateLimiter: GroupMinuteRateLimiter
+  readonly pokeEngine: PokeInteractionEngine
+  readonly debouncer: UserMessageDebouncer<{
+    messageId?: string
+    media?: MediaAttachment[]
+    quotedXml?: string
+  }>
   readonly commitSlot: GroupCommitSlot
   readonly loopBreaker: GroupLoopBreaker
   readonly willingnessGate: AmbientWillingnessGate
@@ -152,7 +245,7 @@ export class AiRuntime {
   private aiSection: AISectionConfig
   private getImplContexts: () => BaseContext[]
   private fetchImpl?: typeof fetch
-  private sessionHistories = new Map<string, ChatMessage[]>()
+  private captioningStickers = new Set<string>()
   private traceFollowers = new Map<Client, string>()
   private closed = false
 
@@ -161,18 +254,25 @@ export class AiRuntime {
     aiConfig?: Partial<AISectionConfig>
     getImplContexts?: () => BaseContext[]
     fetchImpl?: typeof fetch
+    memoryDebounceMs?: number
   }) {
     this.dataDir = opts.dataDir || path.resolve(process.cwd(), "data", "Philia-App-AI")
     this.aiSection = resolveAISectionConfig(opts.aiConfig)
     this.getImplContexts = opts.getImplContexts ?? (() => [])
     this.fetchImpl = opts.fetchImpl
     this.sqlite = new AiSqliteDb(this.dataDir)
+    this.personas = new PersonaStore(this.sqlite)
     this.memories = new ScopedMemoryStore(this.sqlite)
+    this.profiles = new UserProfileStore(this.sqlite)
+    this.relationships = new RelationshipStore(this.sqlite)
+    this.moodEngine = new BotMoodEngine(this.sqlite)
+    this.sessions = new PersistentSessionStore(this.sqlite)
     this.knowledge = new KnowledgeRagStore(this.sqlite)
     this.stickers = new StickerVault(this.sqlite)
     this.mediaCache = new MediaCache(this.sqlite, this.dataDir)
     this.artifacts = new ArtifactStore(this.sqlite, this.dataDir)
     this.skills = new SkillStore(this.sqlite)
+    this.proactivePrefs = new ProactivePrefsStore(this.sqlite)
     this.delegates = new DomainDelegateManager(this.sqlite, this.getImplContexts, {
       allowLocalhost: () => this.aiSection.groupTrigger.allowLocalhostEndpoints,
       fetchImpl: opts.fetchImpl,
@@ -192,7 +292,29 @@ export class AiRuntime {
       fetchImpl: opts.fetchImpl,
     })
 
-    this.ringBuffer = new GroupContextRingBuffer(40)
+    this.memoryLifecycle = new MemoryLifecycleWorker(
+      this.sqlite,
+      this.memories,
+      this.profiles,
+      this.gateway,
+      { debounceMs: opts.memoryDebounceMs ?? 15_000 },
+    )
+
+    this.ringBuffer = new GroupContextRingBuffer(48)
+    this.messageLog = new GroupMessageLogStore(this.sqlite, 300, 24 * 3_600_000)
+    this.recapService = new GroupRecapService(this.messageLog, this.gateway)
+    this.slangMiner = new GroupSlangMiner(
+      this.sqlite,
+      this.messageLog,
+      this.memories,
+      this.gateway,
+      35,
+    )
+    this.outboundIds = new OutboundMessageIdLru(1024)
+    this.followUpTracker = new ActiveFollowUpTracker()
+    this.groupRateLimiter = new GroupMinuteRateLimiter()
+    this.pokeEngine = new PokeInteractionEngine(this.relationships, this.moodEngine, this.gateway)
+
     this.debouncer = new UserMessageDebouncer({
       idleMs: this.aiSection.groupTrigger.debounceIdleMs,
       maxWaitMs: this.aiSection.groupTrigger.debounceMaxWaitMs,
@@ -204,37 +326,191 @@ export class AiRuntime {
       isGroupMuted: gid => this.loopBreaker.isMuted(gid),
       dispatcher: async (rec, delayed) => {
         const ctx = this.getImplContexts()[0]
-        if (!ctx?.api?.sendMsg) return
-        const prefix = delayed ? "⏰ [补发定时提醒] " : "⏰ [定时提醒] "
+        if (!ctx?.api?.sendMsg) {
+          throw new Error("No active Impl sendMsg endpoint available")
+        }
+        const persona = this.resolveActivePersona({
+          scene: rec.scene,
+          groupId: rec.scene === "group" ? rec.targetId : undefined,
+          userId: rec.creatorId,
+        })
+        const hasEnabledProvider = this.listProvidersRaw().some(p => p.enabled)
+        const formattedText =
+          rec.personaVoiced && hasEnabledProvider
+            ? await formatPersonaVoicedReminder({
+                message: rec.message,
+                personaName: persona.name,
+                personaTagline: persona.tagline,
+                delayed,
+                gateway: this.gateway,
+              })
+            : `${delayed ? "⏰ [补发定时提醒] " : "⏰ [定时提醒] "}${rec.message}`
+
         const data =
           rec.scene === "group"
             ? [
-                { type: "mention" as const, data: "user" as const, id: rec.creatorId },
-                { type: "text" as const, data: ` ${prefix}${rec.message}` },
+                {
+                  type: "mention" as const,
+                  data: "user" as const,
+                  id: rec.creatorId,
+                },
+                { type: "text" as const, data: ` ${formattedText}` },
               ]
-            : [{ type: "text" as const, data: `${prefix}${rec.message}` }]
-        await ctx.api.sendMsg({
+            : [{ type: "text" as const, data: formattedText }]
+        const sent = await ctx.api.sendMsg({
           scene: rec.scene === "group" ? "group" : "user",
           id: rec.targetId,
           data,
         })
+        this.recordOutboundSent(sent, {
+          groupId: rec.scene === "group" ? rec.targetId : undefined,
+          userId: rec.creatorId,
+          preview: formattedText,
+        })
       },
     })
     this.reminders.recoverAndRearm()
-    this.ensureDefaultPersona()
+    this.personas.seedOfficialDefaults(
+      this.aiSection.defaultPersonaName,
+      this.aiSection.systemPrompt,
+    )
   }
 
-  private ensureDefaultPersona(): void {
-    const existing = this.listPersonas()
-    if (existing.length === 0) {
-      this.upsertPersona({
-        id: "default",
-        name: this.aiSection.defaultPersonaName,
-        prompt: this.aiSection.systemPrompt,
-        temperature: 0.7,
-        voiceEnabled: false,
+  recordOutboundSent(
+    sentResult: unknown,
+    meta: {
+      groupId?: string
+      userId?: string
+      selfId?: string
+      selfName?: string
+      preview: string
+    },
+  ): void {
+    const sentId =
+      sentResult && typeof sentResult === "object" && "id" in sentResult
+        ? String((sentResult as { id?: unknown }).id ?? "").trim()
+        : ""
+    const now = Date.now()
+    if (sentId) {
+      this.outboundIds.record({
+        messageId: sentId,
+        groupId: meta.groupId,
+        userId: meta.userId,
+        preview: meta.preview.slice(0, 240),
+        timestamp: now,
       })
     }
+    if (meta.groupId && meta.preview.trim()) {
+      const msgId = sentId || makeId("botmsg")
+      const selfId = meta.selfId || "self_bot"
+      const selfName = meta.selfName || this.aiSection.defaultPersonaName
+      this.ringBuffer.observe(meta.groupId, {
+        messageId: msgId,
+        userId: selfId,
+        userName: selfName,
+        role: "assistant",
+        text: meta.preview.slice(0, 300),
+        isBotSelf: true,
+        timestamp: now,
+      })
+      this.messageLog.append({
+        groupId: meta.groupId,
+        messageId: msgId,
+        userId: selfId,
+        userName: selfName,
+        isBot: true,
+        text: meta.preview.slice(0, 300),
+        ts: now,
+      })
+    }
+  }
+
+  observeInboundStickerCandidate(input: {
+    scope: string
+    senderId: string
+    data: Buffer
+    sha256: string
+    mimeType: string
+  }): void {
+    const res = this.stickers.observeCandidate({
+      scope: input.scope,
+      senderId: input.senderId,
+      data: input.data,
+      sha256: input.sha256,
+    })
+    if (!res.readyToPromote) return
+
+    const lockKey = `${input.scope}:${input.sha256}`
+    if (this.captioningStickers.has(lockKey)) return
+    this.captioningStickers.add(lockKey)
+
+    void (async () => {
+      try {
+        const hasProvider = this.listProvidersRaw().some(p => p.enabled)
+        if (!hasProvider) {
+          this.stickers.promoteCandidate({
+            scope: input.scope,
+            sha256: input.sha256,
+            name: `群表情_${input.sha256.slice(0, 6)}`,
+            tags: ["群聊常用"],
+            description: "群成员高频使用表情（待人工审核激活）",
+            activateImmediately: false,
+          })
+          return
+        }
+
+        const vlmRes = await this.gateway.complete({
+          tier: "auxiliary",
+          lane: "background",
+          reasoningEffort: "off",
+          maxOutputTokens: 160,
+          temperature: 0,
+          systemPrompt:
+            '你是表情包审核与标签标注器。若图片包含二维码、收款码、手机号、身份证等隐私敏感信息或露骨违规内容，返回 {"safe":false,"reason":"原因"}；若是正常聊天表情包，返回 {"safe":true,"name":"4~8字名称","tags":["情绪标签1","情绪标签2"],"description":"一句话描述"}。',
+          messages: [
+            {
+              role: "user",
+              content: "请审核并标注这张群高频表情包：",
+              media: [
+                {
+                  mimeType: input.mimeType,
+                  base64Data: input.data.toString("base64"),
+                  sha256: input.sha256,
+                },
+              ],
+            },
+          ],
+        })
+
+        const jsonSlice = extractOutermostJsonObject(vlmRes.text)
+        if (!jsonSlice) return
+        const parsed = JSON.parse(jsonSlice) as {
+          safe?: boolean
+          reason?: string
+          name?: string
+          tags?: string[]
+          description?: string
+        }
+        if (!parsed.safe) {
+          this.stickers.rejectCandidate(input.scope, input.sha256, parsed.reason || "unsafe")
+          return
+        }
+        this.stickers.promoteCandidate({
+          scope: input.scope,
+          sha256: input.sha256,
+          name: (parsed.name || `群表情_${input.sha256.slice(0, 6)}`).slice(0, 24),
+          tags: Array.isArray(parsed.tags)
+            ? parsed.tags.map(String).filter(Boolean).slice(0, 5)
+            : ["日常"],
+          description: (parsed.description || "").slice(0, 120),
+          activateImmediately: true,
+        })
+      } catch {
+        // Keep candidate in observing state on transient VLM errors
+      } finally {
+        this.captioningStickers.delete(lockKey)
+      }
+    })()
   }
 
   getSectionConfig(): AISectionConfig {
@@ -342,6 +618,33 @@ export class AiRuntime {
     return { ok: false, presetId, error: "INVALID_PRESET_PAYLOAD" }
   }
 
+  listPersonaTemplates(): ReadonlyArray<PersonaTemplatePreset> {
+    return OFFICIAL_PERSONA_TEMPLATES
+  }
+
+  applyPersonaTemplate(input: { templateId: string; targetId?: string; bindGlobal?: boolean }): {
+    ok: boolean
+    persona?: PersonaRecord
+    error?: string
+  } {
+    const tpl = OFFICIAL_PERSONA_TEMPLATES.find(t => t.id === input.templateId)
+    if (!tpl) return { ok: false, error: "PERSONA_TEMPLATE_NOT_FOUND" }
+    const saved = this.personas.upsert({
+      ...tpl,
+      id: input.targetId?.trim() || tpl.id,
+      isBuiltin: !input.targetId || input.targetId === tpl.id,
+    })
+    if (input.bindGlobal) {
+      this.personas.setBinding({
+        scopeType: "global",
+        scopeId: "default",
+        personaId: saved.id,
+        updatedBy: "webui_admin",
+      })
+    }
+    return { ok: true, persona: saved }
+  }
+
   listProvidersRaw(): ProviderConfig[] {
     const rows = this.sqlite.db
       .prepare("SELECT * FROM providers ORDER BY updated_at ASC")
@@ -395,7 +698,10 @@ export class AiRuntime {
       baseUrl: string
       defaultModel: string
     },
-  ): Omit<ProviderConfig, "apiKey"> & { hasApiKey: boolean; apiKeyPreview?: string } {
+  ): Omit<ProviderConfig, "apiKey"> & {
+    hasApiKey: boolean
+    apiKeyPreview?: string
+  } {
     const id = input.id?.trim() || makeId("prv")
     const existing = this.sqlite.db.prepare("SELECT api_key FROM providers WHERE id = ?").get(id) as
       | { api_key: string }
@@ -457,10 +763,12 @@ export class AiRuntime {
     return Number(res.changes) > 0
   }
 
-  async probeProvider(input: {
-    providerId?: string
-    provider?: Partial<ProviderConfig>
-  }): Promise<{ ok: boolean; latencyMs: number; models: string[]; error?: string }> {
+  async probeProvider(input: { providerId?: string; provider?: Partial<ProviderConfig> }): Promise<{
+    ok: boolean
+    latencyMs: number
+    models: string[]
+    error?: string
+  }> {
     const rawList = this.listProvidersRaw()
     let target: ProviderConfig | undefined
     if (input.providerId) {
@@ -484,7 +792,12 @@ export class AiRuntime {
       }
     }
     if (!target?.baseUrl) {
-      return { ok: false, latencyMs: 0, models: [], error: "PROVIDER_NOT_FOUND" }
+      return {
+        ok: false,
+        latencyMs: 0,
+        models: [],
+        error: "PROVIDER_NOT_FOUND",
+      }
     }
     return this.gateway.probeProvider(target)
   }
@@ -501,8 +814,38 @@ export class AiRuntime {
   }
 
   saveRouting(next: Partial<RoutingConfig>): RoutingConfig {
+    const current = this.loadSavedRouting()
+    const mergedTiers: RoutingConfig["tiers"] = { ...current.tiers }
+    if (next.tiers && typeof next.tiers === "object") {
+      for (const tierKey of ["auxiliary", "chat", "agent"] as const) {
+        if (tierKey in next.tiers) {
+          const val = (next.tiers as Record<string, TierRouteTarget | null | undefined>)[tierKey]
+          if (!val?.providerId?.trim()) {
+            delete mergedTiers[tierKey]
+          } else {
+            mergedTiers[tierKey] = {
+              providerId: val.providerId.trim(),
+              model: val.model?.trim() || "",
+              ...(typeof val.maxOutputTokens === "number" && val.maxOutputTokens > 0
+                ? { maxOutputTokens: Math.trunc(val.maxOutputTokens) }
+                : {}),
+              ...(val.reasoningEffort ? { reasoningEffort: val.reasoningEffort } : {}),
+            }
+          }
+        }
+      }
+    }
+
     const merged = resolveAISectionConfig({
-      routing: { ...this.loadSavedRouting(), ...next },
+      routing: {
+        ...current,
+        ...next,
+        tiers: mergedTiers,
+        fallbackChain:
+          next.fallbackChain !== undefined
+            ? next.fallbackChain.filter(f => f?.providerId?.trim())
+            : current.fallbackChain,
+      },
     }).routing
     this.sqlite.setMeta("routing_config", JSON.stringify(merged))
     this.aiSection.routing = merged
@@ -511,54 +854,37 @@ export class AiRuntime {
   }
 
   listPersonas(): PersonaRecord[] {
-    const rows = this.sqlite.db
-      .prepare("SELECT * FROM personas ORDER BY updated_at ASC")
-      .all() as Array<Record<string, any>>
-    return rows.map(r => ({
-      id: String(r.id),
-      name: String(r.name),
-      prompt: String(r.prompt),
-      temperature: Number(r.temperature ?? 0.7),
-      voiceEnabled: Boolean(r.voice_enabled),
-      updatedAt: Number(r.updated_at),
-    }))
+    return this.personas.list()
   }
 
-  upsertPersona(input: {
-    id?: string
-    name: string
-    prompt: string
-    temperature?: number
-    voiceEnabled?: boolean
-  }): PersonaRecord {
-    const id = input.id?.trim() || makeId("prs")
-    const now = Date.now()
-    this.sqlite.db
-      .prepare(
-        `INSERT INTO personas (id, name, prompt, temperature, voice_enabled, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           name = excluded.name,
-           prompt = excluded.prompt,
-           temperature = excluded.temperature,
-           voice_enabled = excluded.voice_enabled,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        id,
-        input.name.trim(),
-        input.prompt.trim(),
-        Math.max(0, Math.min(2, Number(input.temperature ?? 0.7))),
-        input.voiceEnabled ? 1 : 0,
-        now,
-      )
-    return this.listPersonas().find(p => p.id === id)!
+  upsertPersona(input: PersonaUpsertInput): PersonaRecord {
+    return this.personas.upsert(input)
   }
 
   deletePersona(id: string): boolean {
-    if (id === "default") return false
-    const res = this.sqlite.db.prepare("DELETE FROM personas WHERE id = ?").run(id)
-    return Number(res.changes) > 0
+    return this.personas.delete(id)
+  }
+
+  resolveActivePersona(opts: {
+    scene: "group" | "private"
+    groupId?: string
+    userId: string
+    overridePersonaId?: string
+  }): PersonaRecord {
+    if (opts.overridePersonaId) {
+      const explicit = this.personas.getById(opts.overridePersonaId)
+      if (explicit) return explicit
+    }
+    const policy =
+      opts.scene === "group" && opts.groupId ? this.getGroupPolicy(opts.groupId) : undefined
+    return this.personas.resolveForTurn({
+      scene: opts.scene,
+      groupId: opts.groupId,
+      userId: opts.userId,
+      policyPersonaId: policy?.personaId,
+      fallbackName: this.aiSection.defaultPersonaName,
+      fallbackPrompt: this.aiSection.systemPrompt,
+    })
   }
 
   listGroupPolicies(): GroupPolicyRecord[] {
@@ -570,6 +896,12 @@ export class AiRuntime {
       personaId: r.persona_id ? String(r.persona_id) : undefined,
       triggerMode: (r.trigger_mode || "mention") as GroupPolicyRecord["triggerMode"],
       ambientEnabled: Boolean(r.ambient_enabled),
+      groupStyle: (r.group_style || "natural_peer") as GroupSocialStyle,
+      showProfileInGroup: Boolean(r.show_profile_in_group),
+      stickerLearningEnabled: Boolean(r.sticker_learning_enabled),
+      slangMiningEnabled:
+        r.slang_mining_enabled === undefined ? true : Boolean(r.slang_mining_enabled),
+      pokeEnabled: r.poke_enabled === undefined ? true : Boolean(r.poke_enabled),
       enabledDelegates: JSON.parse(r.enabled_delegates_json || '["*"]'),
       enabledSkills: JSON.parse(r.enabled_skills_json || '["*"]'),
       rateLimitPerMin: Number(r.rate_limit_per_min ?? 15),
@@ -583,25 +915,70 @@ export class AiRuntime {
 
   saveGroupPolicy(input: {
     groupId: string
-    personaId?: string
+    personaId?: string | null
     triggerMode?: GroupPolicyRecord["triggerMode"]
     ambientEnabled?: boolean
+    groupStyle?: GroupSocialStyle
+    showProfileInGroup?: boolean
+    stickerLearningEnabled?: boolean
+    slangMiningEnabled?: boolean
+    pokeEnabled?: boolean
     enabledDelegates?: string[]
     enabledSkills?: string[]
     rateLimitPerMin?: number
   }): GroupPolicyRecord {
     const now = Date.now()
     const gid = input.groupId.trim()
+    const existing = this.getGroupPolicy(gid)
+
+    const resolvedPersonaId =
+      input.personaId === undefined
+        ? (existing?.personaId ?? null)
+        : input.personaId?.trim() || null
+    const triggerMode = input.triggerMode ?? existing?.triggerMode ?? "mention"
+    const ambientEnabled =
+      input.ambientEnabled !== undefined
+        ? input.ambientEnabled
+        : (existing?.ambientEnabled ?? false)
+    const groupStyle: GroupSocialStyle = input.groupStyle ?? existing?.groupStyle ?? "natural_peer"
+    const showProfileInGroup =
+      input.showProfileInGroup !== undefined
+        ? input.showProfileInGroup
+        : (existing?.showProfileInGroup ?? false)
+    const stickerLearningEnabled =
+      input.stickerLearningEnabled !== undefined
+        ? input.stickerLearningEnabled
+        : (existing?.stickerLearningEnabled ?? false)
+    const slangMiningEnabled =
+      input.slangMiningEnabled !== undefined
+        ? input.slangMiningEnabled
+        : (existing?.slangMiningEnabled ?? true)
+    const pokeEnabled =
+      input.pokeEnabled !== undefined ? input.pokeEnabled : (existing?.pokeEnabled ?? true)
+    const enabledDelegates = input.enabledDelegates ?? existing?.enabledDelegates ?? ["*"]
+    const enabledSkills = input.enabledSkills ?? existing?.enabledSkills ?? ["*"]
+    const rateLimitPerMin = Math.max(
+      1,
+      Math.min(120, Math.trunc(input.rateLimitPerMin ?? existing?.rateLimitPerMin ?? 15)),
+    )
+
     this.sqlite.db
       .prepare(
         `INSERT INTO group_policies (
           group_id, persona_id, trigger_mode, ambient_enabled,
+          group_style, show_profile_in_group, sticker_learning_enabled,
+          slang_mining_enabled, poke_enabled,
           enabled_delegates_json, enabled_skills_json, rate_limit_per_min, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(group_id) DO UPDATE SET
           persona_id = excluded.persona_id,
           trigger_mode = excluded.trigger_mode,
           ambient_enabled = excluded.ambient_enabled,
+          group_style = excluded.group_style,
+          show_profile_in_group = excluded.show_profile_in_group,
+          sticker_learning_enabled = excluded.sticker_learning_enabled,
+          slang_mining_enabled = excluded.slang_mining_enabled,
+          poke_enabled = excluded.poke_enabled,
           enabled_delegates_json = excluded.enabled_delegates_json,
           enabled_skills_json = excluded.enabled_skills_json,
           rate_limit_per_min = excluded.rate_limit_per_min,
@@ -609,18 +986,38 @@ export class AiRuntime {
       )
       .run(
         gid,
-        input.personaId || null,
-        input.triggerMode || "mention",
-        input.ambientEnabled ? 1 : 0,
-        JSON.stringify(input.enabledDelegates ?? ["*"]),
-        JSON.stringify(input.enabledSkills ?? ["*"]),
-        Math.max(1, Math.min(120, input.rateLimitPerMin ?? 15)),
+        resolvedPersonaId,
+        triggerMode,
+        ambientEnabled ? 1 : 0,
+        groupStyle,
+        showProfileInGroup ? 1 : 0,
+        stickerLearningEnabled ? 1 : 0,
+        slangMiningEnabled ? 1 : 0,
+        pokeEnabled ? 1 : 0,
+        JSON.stringify(enabledDelegates),
+        JSON.stringify(enabledSkills),
+        rateLimitPerMin,
         now,
       )
+
+    if (input.personaId !== undefined) {
+      if (resolvedPersonaId) {
+        this.personas.setBinding({
+          scopeType: "group",
+          scopeId: gid,
+          personaId: resolvedPersonaId,
+          updatedBy: "group_policy",
+        })
+      } else {
+        this.personas.deleteBinding("group", gid)
+      }
+    }
+
     return this.getGroupPolicy(gid)!
   }
 
   deleteGroupPolicy(groupId: string): boolean {
+    this.personas.deleteBinding("group", groupId)
     const res = this.sqlite.db.prepare("DELETE FROM group_policies WHERE group_id = ?").run(groupId)
     return Number(res.changes) > 0
   }
@@ -800,6 +1197,95 @@ export class AiRuntime {
     }))
   }
 
+  getTelemetrySummary(opts: { limit?: number } = {}): TelemetrySummary {
+    const limit = Math.max(20, Math.min(2000, opts.limit ?? 500))
+    const rows = this.sqlite.db
+      .prepare(
+        "SELECT stage, duration_ms, provider_id, model, token_usage_json FROM traces ORDER BY ts DESC LIMIT ?",
+      )
+      .all(limit) as Array<Record<string, any>>
+
+    let llmCalls = 0
+    let toolCalls = 0
+    let totalInputTokens = 0
+    let totalOutputTokens = 0
+    let totalCachedTokens = 0
+    let totalReasoningTokens = 0
+    let llmLatencySum = 0
+    const byModelMap = new Map<
+      string,
+      {
+        calls: number
+        inputTokens: number
+        outputTokens: number
+        cachedTokens: number
+        latencySum: number
+      }
+    >()
+
+    for (const r of rows) {
+      const stage = String(r.stage ?? "")
+      if (stage === "tool" || stage === "delegate") toolCalls++
+      if (stage !== "llm") continue
+      llmCalls++
+      const dur = Number(r.duration_ms ?? 0)
+      llmLatencySum += dur
+
+      let usage: TokenUsage | undefined
+      if (r.token_usage_json) {
+        try {
+          usage = JSON.parse(r.token_usage_json)
+        } catch {}
+      }
+      const inTok = Number(usage?.inputTokens ?? 0)
+      const outTok = Number(usage?.outputTokens ?? 0)
+      const cacheTok = Number(usage?.cachedTokens ?? 0)
+      const reasonTok = Number(usage?.reasoningTokens ?? 0)
+      totalInputTokens += inTok
+      totalOutputTokens += outTok
+      totalCachedTokens += cacheTok
+      totalReasoningTokens += reasonTok
+
+      const modelKey = `${r.provider_id || "unknown"}/${r.model || "unknown"}`
+      const prev = byModelMap.get(modelKey) ?? {
+        calls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        latencySum: 0,
+      }
+      prev.calls++
+      prev.inputTokens += inTok
+      prev.outputTokens += outTok
+      prev.cachedTokens += cacheTok
+      prev.latencySum += dur
+      byModelMap.set(modelKey, prev)
+    }
+
+    const cacheHitRate =
+      totalInputTokens > 0 ? Number(((totalCachedTokens / totalInputTokens) * 100).toFixed(1)) : 0
+
+    return {
+      windowTraces: rows.length,
+      llmCalls,
+      toolCalls,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCachedTokens,
+      totalReasoningTokens,
+      cacheHitRate,
+      avgLlmLatencyMs: llmCalls > 0 ? Math.round(llmLatencySum / llmCalls) : 0,
+      byModel: [...byModelMap.entries()].map(([modelKey, s]) => ({
+        modelKey,
+        calls: s.calls,
+        inputTokens: s.inputTokens,
+        outputTokens: s.outputTokens,
+        cachedTokens: s.cachedTokens,
+        avgLatencyMs: s.calls > 0 ? Math.round(s.latencySum / s.calls) : 0,
+      })),
+    }
+  }
+
   followTrace(client: Client, handle = "receiveAiTrace"): void {
     this.traceFollowers.set(client, handle)
   }
@@ -811,8 +1297,11 @@ export class AiRuntime {
   getOverview(): Record<string, unknown> {
     const providers = this.listProvidersMasked()
     const gatewayCounts = this.gateway.getActiveCounts()
-    const pendingApprovals = this.security.listApprovals({ status: "pending" }).length
+    const pendingApprovals = this.security.listApprovals({
+      status: "pending",
+    }).length
     const builtinCfg = this.loadBuiltinConfigRaw()
+    const telemetry = this.getTelemetrySummary({ limit: 200 })
     return {
       providersCount: providers.length,
       enabledProvidersCount: providers.filter(p => p.enabled).length,
@@ -826,12 +1315,15 @@ export class AiRuntime {
       skillsCount: this.skills.list().length,
       knowledgeDocsCount: this.knowledge.count(),
       activeMemoriesCount: this.memories.countActive(),
+      userProfilesCount: this.profiles.list({ limit: 200 }).length,
+      relationshipsCount: this.relationships.list({ limit: 200 }).length,
       stickersCount: this.stickers.list().length,
       artifactsCount: this.artifacts.count(),
       pendingApprovalsCount: pendingApprovals,
       pendingRemindersCount: this.reminders.countPending(),
       enabledBuiltinsCount: listEnabledBuiltinCapabilityViews(builtinCfg).length,
       routing: this.loadSavedRouting(),
+      telemetry,
     }
   }
 
@@ -844,13 +1336,104 @@ export class AiRuntime {
     return undefined
   }
 
+  private async resolveStickerAttachment(matched: {
+    sha256: string
+    urlOrPath: string
+    name: string
+    description: string
+  }): Promise<MediaAttachment | undefined> {
+    let att = this.mediaCache.toAttachment(matched.sha256)
+    if (!att && matched.urlOrPath) {
+      const inlineBuf = this.resolveStickerBuffer(matched.urlOrPath)
+      if (inlineBuf) {
+        const info = inspectRasterImage(inlineBuf)
+        if (info) {
+          const cached = this.mediaCache.ingestBuffer(inlineBuf, info.mimeType)
+          att = this.mediaCache.toAttachment(cached.sha256)
+        }
+      } else if (/^https?:\/\//i.test(matched.urlOrPath)) {
+        try {
+          const cached = await this.mediaCache.ingestSource(matched.urlOrPath, {
+            allowLocalhost: this.aiSection.groupTrigger.allowLocalhostEndpoints,
+            fetchImpl: this.fetchImpl,
+          })
+          att = this.mediaCache.toAttachment(cached.sha256)
+        } catch {}
+      }
+    }
+    return att
+  }
+
+  private buildCompactCapabilityDirectory(secCtx: {
+    callerRole: RoleLevel
+    enabledDelegates?: string[]
+  }): Array<{ id: string; title: string }> {
+    const out: Array<{ id: string; title: string }> = []
+    for (const b of listEnabledBuiltinCapabilityViews(this.loadBuiltinConfigRaw())) {
+      if (
+        this.security.canDiscover(secCtx, {
+          id: b.id,
+          requiredRole: b.requiredRole,
+        })
+      ) {
+        out.push({ id: b.id, title: b.title })
+      }
+    }
+    for (const d of this.delegates.list({ onlyEnabled: true })) {
+      if (
+        this.security.canDiscover(secCtx, {
+          id: `delegate:${d.id}`,
+          requiredRole: d.requiredRole,
+          delegateId: d.id,
+        })
+      ) {
+        out.push({
+          id: `delegate:${d.id}`,
+          title: `${d.domain}: ${d.description.slice(0, 36)}`,
+        })
+      }
+    }
+    return out
+  }
+
+  private isReadOnlyToolCall(tc: ToolCallItem, tainted: boolean): boolean {
+    if (
+      tc.name === "discover_capabilities" ||
+      tc.name === "read_artifact" ||
+      tc.name === "search_knowledge" ||
+      tc.name === "load_skill"
+    ) {
+      return true
+    }
+    if (tc.name === "invoke_capability" && !tainted) {
+      const capId = String(tc.arguments?.capability_id ?? "").trim()
+      if (
+        capId === "builtin.web_search" ||
+        capId === "builtin.web_fetch" ||
+        capId === "builtin.time_and_calc" ||
+        capId === "builtin.group_recap"
+      ) {
+        return true
+      }
+      if (capId.startsWith("delegate:")) {
+        const dlg = this.delegates.getById(capId.slice("delegate:".length))
+        if (dlg?.enabled && dlg.mode === "sandbox_capture") return true
+      }
+    }
+    return false
+  }
+
   private async executeBuiltinCapability(
     capId: string,
     callArgs: Record<string, unknown>,
     effectiveCtx: ExecutionSecurityContext,
     scopeKey: string,
     turnBag?: TurnMediaBag,
-  ): Promise<{ output: string; becameTainted?: boolean; toolMedia?: MediaAttachment[] }> {
+  ): Promise<{
+    output: string
+    becameTainted?: boolean
+    toolMedia?: MediaAttachment[]
+  }> {
     const builtinCfg = this.loadBuiltinConfigRaw()
     const enabledViews = listEnabledBuiltinCapabilityViews(builtinCfg)
     const meta = enabledViews.find(v => v.id === capId)
@@ -876,7 +1459,11 @@ export class AiRuntime {
     })
     if (gate.status !== "allow") {
       return {
-        output: JSON.stringify({ ok: false, status: gate.status, message: gate.message }),
+        output: JSON.stringify({
+          ok: false,
+          status: gate.status,
+          message: gate.message,
+        }),
       }
     }
 
@@ -887,10 +1474,32 @@ export class AiRuntime {
       return { output: JSON.stringify(res) }
     }
 
+    if (capId === "builtin.group_recap") {
+      if (effectiveCtx.scene !== "group" || !effectiveCtx.groupId) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: "GROUP_RECAP_ONLY_IN_GROUP",
+          }),
+        }
+      }
+      const count =
+        typeof callArgs.count === "number" ? Math.max(10, Math.min(300, callArgs.count)) : 80
+      const focusTopic = typeof callArgs.focus_topic === "string" ? callArgs.focus_topic : undefined
+      const recap = await this.recapService.generateRecap({
+        groupId: effectiveCtx.groupId,
+        count,
+        focusTopic,
+      })
+      return { output: JSON.stringify(recap), becameTainted: true }
+    }
+
     if (capId === "builtin.web_search") {
       const query = String(callArgs.query ?? "").trim()
       if (!query) {
-        return { output: JSON.stringify({ ok: false, error: "EMPTY_SEARCH_QUERY" }) }
+        return {
+          output: JSON.stringify({ ok: false, error: "EMPTY_SEARCH_QUERY" }),
+        }
       }
       const maxResults =
         typeof callArgs.max_results === "number"
@@ -972,7 +1581,11 @@ export class AiRuntime {
           ? effectiveCtx.groupId
           : effectiveCtx.userId
       if (action === "list") {
-        const list = this.reminders.list({ scope: scopeKey, status: "pending", limit: 20 })
+        const list = this.reminders.list({
+          scope: scopeKey,
+          status: "pending",
+          limit: 20,
+        })
         return {
           output: JSON.stringify({
             ok: true,
@@ -985,6 +1598,8 @@ export class AiRuntime {
         const cancelled = this.reminders.cancel(rmdId, {
           callerId: effectiveCtx.userId,
           isAdmin: roleRank(effectiveCtx.callerRole) >= roleRank("admin"),
+          callerScope: scopeKey,
+          isGlobalAdmin: Boolean(effectiveCtx.isGlobalAdmin),
         })
         return { output: JSON.stringify(cancelled) }
       }
@@ -992,12 +1607,14 @@ export class AiRuntime {
         const now = Date.now()
         const delaySec =
           typeof callArgs.delay_seconds === "number" ? callArgs.delay_seconds : undefined
+        const recurrence =
+          typeof callArgs.recurrence === "string" ? callArgs.recurrence.trim() : undefined
         const fireAtMs =
           typeof callArgs.fire_at_ms === "number"
             ? callArgs.fire_at_ms
             : delaySec !== undefined
               ? now + Math.round(delaySec * 1000)
-              : Number.NaN
+              : undefined
         try {
           const created = this.reminders.create({
             scene: effectiveCtx.scene,
@@ -1005,6 +1622,7 @@ export class AiRuntime {
             creatorId: effectiveCtx.userId,
             message: String(callArgs.message ?? ""),
             fireAt: fireAtMs,
+            recurrence,
             now,
           })
           return {
@@ -1022,13 +1640,21 @@ export class AiRuntime {
           }
         }
       }
-      return { output: JSON.stringify({ ok: false, error: `UNKNOWN_REMINDER_ACTION: ${action}` }) }
+      return {
+        output: JSON.stringify({
+          ok: false,
+          error: `UNKNOWN_REMINDER_ACTION: ${action}`,
+        }),
+      }
     }
 
     if (capId === "builtin.send_sticker") {
       if (turnBag?.stickerSent) {
         return {
-          output: JSON.stringify({ ok: false, error: "STICKER_LIMIT_PER_TURN_REACHED" }),
+          output: JSON.stringify({
+            ok: false,
+            error: "STICKER_LIMIT_PER_TURN_REACHED",
+          }),
         }
       }
       const query = String(callArgs.query ?? "").trim()
@@ -1038,29 +1664,18 @@ export class AiRuntime {
         groupId: effectiveCtx.groupId,
       })
       if (!matched) {
-        return { output: JSON.stringify({ ok: false, error: "NO_MATCHING_STICKER" }) }
-      }
-      let att = this.mediaCache.toAttachment(matched.sha256)
-      if (!att && matched.urlOrPath) {
-        const inlineBuf = this.resolveStickerBuffer(matched.urlOrPath)
-        if (inlineBuf) {
-          const info = inspectRasterImage(inlineBuf)
-          if (info) {
-            const cached = this.mediaCache.ingestBuffer(inlineBuf, info.mimeType)
-            att = this.mediaCache.toAttachment(cached.sha256)
-          }
-        } else if (/^https?:\/\//i.test(matched.urlOrPath)) {
-          try {
-            const cached = await this.mediaCache.ingestSource(matched.urlOrPath, {
-              allowLocalhost: allowLocal,
-              fetchImpl: this.fetchImpl,
-            })
-            att = this.mediaCache.toAttachment(cached.sha256)
-          } catch {}
+        return {
+          output: JSON.stringify({ ok: false, error: "NO_MATCHING_STICKER" }),
         }
       }
+      const att = await this.resolveStickerAttachment(matched)
       if (!att) {
-        return { output: JSON.stringify({ ok: false, error: "STICKER_MEDIA_UNAVAILABLE" }) }
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: "STICKER_MEDIA_UNAVAILABLE",
+          }),
+        }
       }
       if (turnBag) {
         turnBag.stickerSent = true
@@ -1069,6 +1684,7 @@ export class AiRuntime {
           mimeType: att.mimeType,
           base64Data: att.base64Data,
           summary: matched.description || matched.name,
+          isReactionSticker: true,
         })
       }
       return {
@@ -1084,12 +1700,17 @@ export class AiRuntime {
     if (capId === "builtin.generate_image") {
       if (turnBag && turnBag.imageGenCount >= 1) {
         return {
-          output: JSON.stringify({ ok: false, error: "IMAGE_GEN_LIMIT_PER_TURN_REACHED" }),
+          output: JSON.stringify({
+            ok: false,
+            error: "IMAGE_GEN_LIMIT_PER_TURN_REACHED",
+          }),
         }
       }
       const prompt = String(callArgs.prompt ?? "").trim()
       if (!prompt) {
-        return { output: JSON.stringify({ ok: false, error: "EMPTY_IMAGE_PROMPT" }) }
+        return {
+          output: JSON.stringify({ ok: false, error: "EMPTY_IMAGE_PROMPT" }),
+        }
       }
       const route = builtinCfg.imageRoute
       const provider = route
@@ -1149,7 +1770,12 @@ export class AiRuntime {
       }
     }
 
-    return { output: JSON.stringify({ ok: false, error: `UNKNOWN_BUILTIN_CAPABILITY: ${capId}` }) }
+    return {
+      output: JSON.stringify({
+        ok: false,
+        error: `UNKNOWN_BUILTIN_CAPABILITY: ${capId}`,
+      }),
+    }
   }
 
   private async executeMetaTool(
@@ -1157,7 +1783,11 @@ export class AiRuntime {
     args: Record<string, unknown>,
     secCtx: ExecutionSecurityContext,
     turnBag?: TurnMediaBag,
-  ): Promise<{ output: string; becameTainted?: boolean; toolMedia?: MediaAttachment[] }> {
+  ): Promise<{
+    output: string
+    becameTainted?: boolean
+    toolMedia?: MediaAttachment[]
+  }> {
     const scopeKey =
       secCtx.scene === "group" && secCtx.groupId
         ? `group:${secCtx.groupId}`
@@ -1177,7 +1807,12 @@ export class AiRuntime {
         .toLowerCase()
       const builtinViews = listEnabledBuiltinCapabilityViews(this.loadBuiltinConfigRaw()).filter(
         c => {
-          if (!this.security.canDiscover(secCtx, { id: c.id, requiredRole: c.requiredRole })) {
+          if (
+            !this.security.canDiscover(secCtx, {
+              id: c.id,
+              requiredRole: c.requiredRole,
+            })
+          ) {
             return false
           }
           if (
@@ -1193,7 +1828,12 @@ export class AiRuntime {
 
       const peerCaps = await this.delegates.discoverLivePeerCapabilities()
       const visiblePeers = peerCaps.filter(c => {
-        if (!this.security.canDiscover(secCtx, { id: c.id, requiredRole: c.requiredRole })) {
+        if (
+          !this.security.canDiscover(secCtx, {
+            id: c.id,
+            requiredRole: c.requiredRole,
+          })
+        ) {
           return false
         }
         if (q && !`${c.id} ${c.title} ${c.description}`.toLowerCase().includes(q)) return false
@@ -1247,7 +1887,7 @@ export class AiRuntime {
       return {
         output: JSON.stringify({
           builtin_capabilities: builtinViews,
-          peer_capabilities: [...builtinViews, ...visiblePeers],
+          peer_capabilities: visiblePeers,
           domain_delegates: visibleDelegates,
           mcp_tools: visibleMcp,
         }),
@@ -1274,7 +1914,9 @@ export class AiRuntime {
         const dlgId = capId.slice("delegate:".length)
         const dlg = this.delegates.getById(dlgId)
         if (!dlg?.enabled) {
-          return { output: JSON.stringify({ ok: false, error: "DELEGATE_NOT_FOUND" }) }
+          return {
+            output: JSON.stringify({ ok: false, error: "DELEGATE_NOT_FOUND" }),
+          }
         }
         const gate = this.security.evaluateExecution(effectiveCtx, {
           capabilityId: capId,
@@ -1285,7 +1927,11 @@ export class AiRuntime {
         })
         if (gate.status !== "allow") {
           return {
-            output: JSON.stringify({ ok: false, status: gate.status, message: gate.message }),
+            output: JSON.stringify({
+              ok: false,
+              status: gate.status,
+              message: gate.message,
+            }),
           }
         }
 
@@ -1355,7 +2001,9 @@ export class AiRuntime {
         const mcpToolName = rest.join(":")
         const srv = this.listMcpServersRaw().find(s => s.id === srvId && s.enabled)
         if (!srv || !mcpToolName) {
-          return { output: JSON.stringify({ ok: false, error: "MCP_TOOL_NOT_FOUND" }) }
+          return {
+            output: JSON.stringify({ ok: false, error: "MCP_TOOL_NOT_FOUND" }),
+          }
         }
         const gate = this.security.evaluateExecution(effectiveCtx, {
           capabilityId: capId,
@@ -1365,7 +2013,11 @@ export class AiRuntime {
         })
         if (gate.status !== "allow") {
           return {
-            output: JSON.stringify({ ok: false, status: gate.status, message: gate.message }),
+            output: JSON.stringify({
+              ok: false,
+              status: gate.status,
+              message: gate.message,
+            }),
           }
         }
         const rawOut =
@@ -1402,7 +2054,13 @@ export class AiRuntime {
         requiresApproval: meta?.requiresApproval,
       })
       if (gate.status !== "allow") {
-        return { output: JSON.stringify({ ok: false, status: gate.status, message: gate.message }) }
+        return {
+          output: JSON.stringify({
+            ok: false,
+            status: gate.status,
+            message: gate.message,
+          }),
+        }
       }
 
       const res = await this.delegates.invokePeerCapability(capId, callArgs, effectiveCtx)
@@ -1423,7 +2081,12 @@ export class AiRuntime {
         enabledSkills: secCtx.enabledSkills,
       })
       if (!loaded.ok || !loaded.skill) {
-        return { output: JSON.stringify({ ok: false, error: loaded.error || "SKILL_NOT_FOUND" }) }
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error: loaded.error || "SKILL_NOT_FOUND",
+          }),
+        }
       }
       return {
         output: JSON.stringify({
@@ -1471,12 +2134,26 @@ export class AiRuntime {
         targetScope = `private:${secCtx.userId}`
       }
 
+      if (
+        (turnBag?.toolTainted || turnBag?.untrustedQuote) &&
+        (targetScope === "global_public" || targetScope.startsWith("group:"))
+      ) {
+        return {
+          output: JSON.stringify({
+            ok: false,
+            error:
+              "MEMORY_TAINTED_SHARED_SCOPE_DENIED: 当前回合包含外部网页/MCP或未授信引用内容，禁止直接写入公共或群共享记忆",
+          }),
+        }
+      }
+
       const rec = this.memories.ingest({
         scope: targetScope,
         kind,
         content,
         sourceUserId: secCtx.userId,
         sourceRole: secCtx.callerRole,
+        subjectUserId: targetReq === "self" ? secCtx.userId : undefined,
       })
       return {
         output: JSON.stringify({
@@ -1519,7 +2196,145 @@ export class AiRuntime {
       }
     }
 
-    return { output: JSON.stringify({ ok: false, error: `UNKNOWN_META_TOOL: ${toolName}` }) }
+    return {
+      output: JSON.stringify({
+        ok: false,
+        error: `UNKNOWN_META_TOOL: ${toolName}`,
+      }),
+    }
+  }
+
+  async dryRunChat(input: {
+    scene?: "group" | "private"
+    groupId?: string
+    userId?: string
+    userName?: string
+    personaId?: string
+    userText: string
+    executeLlm?: boolean
+  }): Promise<{
+    persona: PersonaRecord
+    systemPrompt: string
+    stablePrefixHash: string
+    dynamicTurnContent: string
+    selectedTier: LlmTier
+    seriousOverride: boolean
+    recalledMemories: string[]
+    userProfile?: ReturnType<UserProfileStore["get"]>
+    relationship: ReturnType<RelationshipStore["getOrDefault"]>
+    mood: ReturnType<BotMoodEngine["getState"]>
+    llmExecuted: boolean
+    llmSkippedReason?: string
+    providerId?: string
+    model?: string
+    replyText?: string
+    thinkingText?: string
+    inlineStickers?: string[]
+    usage?: TokenUsage
+  }> {
+    const scene = input.scene ?? "group"
+    const groupId = scene === "group" ? input.groupId || "playground_group" : undefined
+    const userId = input.userId?.trim() || "playground_user"
+    const userName = input.userName?.trim() || "测试用户"
+    const sessionKey = scene === "group" && groupId ? `group:${groupId}` : `private:${userId}`
+    const profileScope: MemoryScope =
+      scene === "group" && groupId ? `user_in_group:${groupId}:${userId}` : `private:${userId}`
+
+    const persona = this.resolveActivePersona({
+      scene,
+      groupId,
+      userId,
+      overridePersonaId: input.personaId,
+    })
+
+    const recalledMemories = this.memories
+      .search({ scene, groupId, userId }, input.userText, { limit: 5 })
+      .map(m => m.content)
+    const knowledgeSnippets = this.knowledge
+      .search(input.userText, { limit: 3 })
+      .map(d => ({ title: d.title, content: d.content }))
+    const userProfile = this.profiles.get(profileScope, userId)
+    const relationship = this.relationships.getOrDefault(sessionKey, userId, userName)
+    const mood = this.moodEngine.getState(sessionKey)
+    const seriousOverride = detectSeriousTurnOverride(input.userText, false)
+    const selectedTier = selectTurnTier({
+      userText: input.userText,
+      hasMedia: false,
+      seriousOverride,
+    })
+
+    const systemPrompt = buildStableSystemPrompt({
+      personaName: persona.name,
+      personaPrompt: persona.prompt,
+      scene,
+      persona,
+    })
+    const stablePrefixHash = computeStablePrefixHash(systemPrompt, [...FROZEN_META_TOOLS])
+
+    const userTurn = assembleDynamicUserTurn({
+      userText: input.userText,
+      senderName: userName,
+      senderId: userId,
+      userProfileXml: this.profiles.formatXml(userProfile),
+      interactionStateXml: formatInteractionStateXml({
+        relationship,
+        mood,
+        seriousOverride,
+      }),
+      capabilityDirectory: this.buildCompactCapabilityDirectory({
+        callerRole: "admin",
+      }),
+      memories: recalledMemories,
+      knowledgeSnippets,
+      skillCatalog: this.skills.listCatalogForTurn({ callerRole: "admin" }),
+    })
+
+    const hasEnabledProvider = this.listProvidersRaw().some(p => p.enabled)
+    if (input.executeLlm === false || !hasEnabledProvider) {
+      return {
+        persona,
+        systemPrompt,
+        stablePrefixHash,
+        dynamicTurnContent: userTurn.content,
+        selectedTier,
+        seriousOverride,
+        recalledMemories,
+        userProfile,
+        relationship,
+        mood,
+        llmExecuted: false,
+        llmSkippedReason: input.executeLlm === false ? "PREVIEW_ONLY" : "NO_ENABLED_PROVIDER",
+      }
+    }
+
+    const res = await this.gateway.complete({
+      tier: selectedTier,
+      lane: "interactive",
+      systemPrompt,
+      messages: [userTurn],
+      tools: [...FROZEN_META_TOOLS],
+      temperature: persona.temperature,
+    })
+    const stickerOut = extractInlineStickerTags(res.text)
+    return {
+      persona,
+      systemPrompt,
+      stablePrefixHash,
+      dynamicTurnContent: userTurn.content,
+      selectedTier,
+      seriousOverride,
+      recalledMemories,
+      userProfile,
+      relationship,
+      mood,
+      llmExecuted: true,
+      providerId: res.providerId,
+      model: res.model,
+      replyText: stickerOut.cleanText,
+      thinkingText: res.thinking?.text || res.thinking?.reasoningContent,
+      inlineStickers: stickerOut.stickerTags,
+      usage: res.usage,
+    }
   }
 
   async executeChatTurn(input: {
@@ -1528,39 +2343,53 @@ export class AiRuntime {
     userId: string
     userName?: string
     userRole?: string
+    isGlobalAdmin?: boolean
     userText: string
+    sourceMessageId?: string
+    quotedMessageXml?: string
+    triggerKind?: string
+    allowNoReply?: boolean
     replyToMessageId?: string
     excludeMessageIds?: string[]
     media?: MediaAttachment[]
     token?: CancelToken
-  }): Promise<{ aborted: boolean; replyText: string; delivery?: PlannedDelivery }> {
+  }): Promise<{
+    aborted: boolean
+    suppressedNoReply?: boolean
+    replyText: string
+    delivery?: PlannedDelivery
+  }> {
     const sessionKey =
       input.scene === "group" && input.groupId
         ? `group:${input.groupId}`
         : `private:${input.userId}`
+    const profileScope: MemoryScope =
+      input.scene === "group" && input.groupId
+        ? `user_in_group:${input.groupId}:${input.userId}`
+        : `private:${input.userId}`
+
     const callerRole = normalizeRole(input.userRole)
     const policy =
       input.scene === "group" && input.groupId ? this.getGroupPolicy(input.groupId) : undefined
+    const persona = this.resolveActivePersona({
+      scene: input.scene,
+      groupId: input.groupId,
+      userId: input.userId,
+    })
 
-    const personas = this.listPersonas()
-    const persona = (policy?.personaId
-      ? personas.find(p => p.id === policy.personaId)
-      : undefined) ||
-      personas[0] || {
-        id: "default",
-        name: this.aiSection.defaultPersonaName,
-        prompt: this.aiSection.systemPrompt,
-        temperature: 0.7,
-        voiceEnabled: false,
-        updatedAt: 0,
-      }
+    const seriousOverrideInitial = detectSeriousTurnOverride(input.userText, false)
+    const initialTier = selectTurnTier({
+      userText: input.userText,
+      hasMedia: Boolean(input.media?.length),
+      seriousOverride: seriousOverrideInitial,
+    })
 
     const startTs = Date.now()
     this.recordTrace({
       sessionId: sessionKey,
       scene: sessionKey,
       stage: "route",
-      summary: `开始会话回合 (${callerRole})：${input.userText.slice(0, 80)}`,
+      summary: `开始回合 (${callerRole}, tier=${initialTier}, persona=${persona.id}${input.triggerKind ? `, trig=${input.triggerKind}` : ""})：${input.userText.slice(0, 72)}`,
     })
 
     const recalledMemories = this.memories
@@ -1577,6 +2406,25 @@ export class AiRuntime {
       callerRole,
       enabledSkills: policy?.enabledSkills,
     })
+    const capabilityDirectory = this.buildCompactCapabilityDirectory({
+      callerRole,
+      enabledDelegates: policy?.enabledDelegates,
+    })
+    const userProfile = this.profiles.get(profileScope, input.userId)
+    const currentRelationship = this.relationships.getOrDefault(
+      sessionKey,
+      input.userId,
+      input.userName ?? "",
+    )
+    const currentMood = this.moodEngine.getState(sessionKey)
+    const interactionStateXml = formatInteractionStateXml({
+      relationship: currentRelationship,
+      mood: currentMood,
+      seriousOverride: seriousOverrideInitial,
+      triggerKind: input.triggerKind,
+      allowNoReply: input.allowNoReply,
+    })
+
     const groupDeltaXml =
       input.scene === "group" && input.groupId
         ? this.ringBuffer.consumeDeltaXml(input.groupId, sessionKey, {
@@ -1588,14 +2436,19 @@ export class AiRuntime {
       personaName: persona.name,
       personaPrompt: persona.prompt,
       scene: input.scene,
+      persona,
     })
 
-    const history = [...(this.sessionHistories.get(sessionKey) ?? [])]
+    const history = this.sessions.loadContextMessages(sessionKey)
     const userTurn = assembleDynamicUserTurn({
       userText: input.userText,
       senderName: input.userName,
       senderId: input.userId,
       groupDeltaXml,
+      quotedMessageXml: input.quotedMessageXml,
+      interactionStateXml,
+      userProfileXml: this.profiles.formatXml(userProfile),
+      capabilityDirectory,
       memories: recalledMemories,
       knowledgeSnippets,
       skillCatalog,
@@ -1610,7 +2463,8 @@ export class AiRuntime {
       userId: input.userId,
       userName: input.userName,
       callerRole,
-      tainted: Boolean(groupDeltaXml),
+      isGlobalAdmin: Boolean(input.isGlobalAdmin),
+      tainted: Boolean(groupDeltaXml || input.quotedMessageXml),
       enabledDelegates: policy?.enabledDelegates,
       enabledSkills: policy?.enabledSkills,
     }
@@ -1619,23 +2473,27 @@ export class AiRuntime {
       stickerSent: false,
       imageGenCount: 0,
       toolTainted: false,
+      untrustedQuote: Boolean(input.quotedMessageXml),
     }
+    const toolBreadcrumbs: string[] = []
 
     let stickyProviderId: string | undefined
     let stickyModel: string | undefined
     let finalReply = ""
+    let hadToolActivity = false
 
     for (let step = 0; step < 6; step++) {
       if (input.token?.aborted) {
         return { aborted: true, replyText: "" }
       }
 
+      const activeTier: LlmTier = step === 0 ? initialTier : "agent"
       const llmStart = Date.now()
-      const res = await this.gateway.complete({
+      let res = await this.gateway.complete({
         sessionId: sessionKey,
         stickyProviderId,
         stickyModel,
-        tier: step === 0 ? "chat" : "agent",
+        tier: activeTier,
         lane: "interactive",
         systemPrompt,
         messages: workingMessages,
@@ -1644,17 +2502,43 @@ export class AiRuntime {
         signal: input.token?.signal,
       })
 
+      // 1-shot thinking budget exhaustion recovery
+      if (res.thinkingExhausted && !input.token?.aborted) {
+        res = await this.gateway.complete({
+          sessionId: sessionKey,
+          stickyProviderId: res.providerId,
+          stickyModel: res.model,
+          tier: activeTier,
+          lane: "interactive",
+          systemPrompt,
+          messages: workingMessages,
+          tools: [...FROZEN_META_TOOLS],
+          temperature: persona.temperature,
+          maxOutputTokens: 8192,
+          reasoningEffort: "low",
+          signal: input.token?.signal,
+        })
+      }
+
       stickyProviderId = res.providerId
       stickyModel = res.model
       this.recordTrace({
         sessionId: sessionKey,
         scene: sessionKey,
         stage: "llm",
-        summary: `步骤 ${step + 1}: ${res.providerId}/${res.model} -> ${res.finishReason}`,
+        summary: `步骤 ${step + 1} [${activeTier}]: ${res.providerId}/${res.model} -> ${res.finishReason}`,
         durationMs: Date.now() - llmStart,
         providerId: res.providerId,
         model: res.model,
         tokenUsage: res.usage,
+        payloadJson: JSON.stringify({
+          step: step + 1,
+          tier: activeTier,
+          finishReason: res.finishReason,
+          toolCallsCount: res.toolCalls.length,
+          hasThinking: Boolean(res.thinking?.text || res.thinking?.reasoningContent),
+          usage: res.usage,
+        }),
       })
 
       if (res.truncatedToolCall) {
@@ -1665,7 +2549,11 @@ export class AiRuntime {
       }
 
       if (res.toolCalls.length === 0) {
-        finalReply = res.text.trim()
+        finalReply =
+          res.text.trim() ||
+          (res.thinkingExhausted || res.finishReason === "length"
+            ? "模型思考预算耗尽未生成正文，请精简问题或调高输出上限后重试。"
+            : "")
         workingMessages.push({
           role: "assistant",
           content: finalReply,
@@ -1674,6 +2562,7 @@ export class AiRuntime {
         break
       }
 
+      hadToolActivity = true
       workingMessages.push({
         role: "assistant",
         content: res.text,
@@ -1681,27 +2570,106 @@ export class AiRuntime {
         ...(res.thinking ? { thinking: res.thinking } : {}),
       })
 
-      for (const tc of res.toolCalls) {
-        const toolStart = Date.now()
-        const execRes = await this.executeMetaTool(tc.name, tc.arguments, secCtx, turnBag)
-        if (execRes.becameTainted) {
-          secCtx.tainted = true
-          turnBag.toolTainted = true
+      // Execute consecutive read-only tool calls in parallel batches via Promise.allSettled;
+      // mutating or approval-gated calls act as serial barriers!
+      let cursor = 0
+      while (cursor < res.toolCalls.length) {
+        const firstCall = res.toolCalls[cursor]
+        if (this.isReadOnlyToolCall(firstCall, secCtx.tainted)) {
+          const batch: ToolCallItem[] = []
+          while (
+            cursor < res.toolCalls.length &&
+            this.isReadOnlyToolCall(res.toolCalls[cursor], secCtx.tainted)
+          ) {
+            batch.push(res.toolCalls[cursor])
+            cursor++
+          }
+
+          const batchStart = Date.now()
+          const settled = await Promise.allSettled(
+            batch.map(tc => this.executeMetaTool(tc.name, tc.arguments, secCtx, turnBag)),
+          )
+
+          for (let bIdx = 0; bIdx < batch.length; bIdx++) {
+            const tc = batch[bIdx]
+            const outcome = settled[bIdx]
+            const execRes =
+              outcome.status === "fulfilled"
+                ? outcome.value
+                : {
+                    output: JSON.stringify({
+                      ok: false,
+                      error:
+                        outcome.reason instanceof Error
+                          ? outcome.reason.message
+                          : String(outcome.reason),
+                    }),
+                  }
+            if (execRes.becameTainted) {
+              secCtx.tainted = true
+              turnBag.toolTainted = true
+            }
+            const labelTarget =
+              tc.name === "invoke_capability"
+                ? String(tc.arguments?.capability_id ?? tc.name)
+                : tc.name
+            toolBreadcrumbs.push(`${labelTarget}->ok`)
+            this.recordTrace({
+              sessionId: sessionKey,
+              scene: sessionKey,
+              stage: "tool",
+              summary: `并行只读调用 ${labelTarget}: ${execRes.output.slice(0, 110)}`,
+              durationMs: Date.now() - batchStart,
+              payloadJson: JSON.stringify({
+                tool: tc.name,
+                args: tc.arguments,
+                parallelBatchSize: batch.length,
+                outputPreview: execRes.output.slice(0, 500),
+              }),
+            })
+            workingMessages.push({
+              role: "tool",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: execRes.output,
+              ...(execRes.toolMedia?.length ? { media: execRes.toolMedia } : {}),
+            })
+          }
+        } else {
+          const tc = res.toolCalls[cursor]
+          cursor++
+          const toolStart = Date.now()
+          const execRes = await this.executeMetaTool(tc.name, tc.arguments, secCtx, turnBag)
+          if (execRes.becameTainted) {
+            secCtx.tainted = true
+            turnBag.toolTainted = true
+          }
+          const labelTarget =
+            tc.name === "invoke_capability"
+              ? String(tc.arguments?.capability_id ?? tc.name)
+              : tc.name
+          toolBreadcrumbs.push(`${labelTarget}->done`)
+          this.recordTrace({
+            sessionId: sessionKey,
+            scene: sessionKey,
+            stage: "tool",
+            summary: `调用 ${labelTarget}: ${execRes.output.slice(0, 110)}`,
+            durationMs: Date.now() - toolStart,
+            payloadJson: JSON.stringify({
+              tool: tc.name,
+              args: tc.arguments,
+              parallelBatchSize: 1,
+              outputPreview: execRes.output.slice(0, 500),
+            }),
+          })
+          workingMessages.push({
+            role: "tool",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: execRes.output,
+            ...(execRes.toolMedia?.length ? { media: execRes.toolMedia } : {}),
+          })
         }
-        this.recordTrace({
-          sessionId: sessionKey,
-          scene: sessionKey,
-          stage: "tool",
-          summary: `调用 ${tc.name}: ${execRes.output.slice(0, 120)}`,
-          durationMs: Date.now() - toolStart,
-        })
-        workingMessages.push({
-          role: "tool",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          content: execRes.output,
-          ...(execRes.toolMedia?.length ? { media: execRes.toolMedia } : {}),
-        })
       }
     }
 
@@ -1709,16 +2677,99 @@ export class AiRuntime {
       return { aborted: true, replyText: "" }
     }
 
-    if (!finalReply) {
+    // [NO_REPLY] silent escape hatch for active-window / ambient turns
+    if (
+      input.allowNoReply &&
+      /^\[?\s*NO_REPLY\s*\]?[。.~～\s]*$/i.test(finalReply.trim()) &&
+      turnBag.outboundImages.length === 0
+    ) {
+      this.recordTrace({
+        sessionId: sessionKey,
+        scene: sessionKey,
+        stage: "reply",
+        summary: "模型选择 [NO_REPLY] 保持静默，不消耗旁听配额",
+        durationMs: Date.now() - startTs,
+      })
+      return {
+        aborted: false,
+        suppressedNoReply: true,
+        replyText: "",
+      }
+    }
+
+    // Zero-roundtrip inline [表情:标签] extraction BEFORE TTS, history persistence, and delivery
+    const seriousOverrideFinal = detectSeriousTurnOverride(input.userText, hadToolActivity)
+    const stickerExtract = extractInlineStickerTags(finalReply)
+    finalReply = stickerExtract.cleanText
+
+    let stickerTiming: "before" | "after" | undefined
+    if (!seriousOverrideFinal && !turnBag.stickerSent && stickerExtract.stickerTags.length > 0) {
+      const matched = this.stickers.selectMatching({
+        query: stickerExtract.stickerTags[0],
+        scene: input.scene,
+        groupId: input.groupId,
+      })
+      if (matched) {
+        const att = await this.resolveStickerAttachment(matched)
+        if (att) {
+          turnBag.stickerSent = true
+          stickerTiming = "after"
+          turnBag.outboundImages.push({
+            name: `${matched.name || "sticker"}.png`,
+            mimeType: att.mimeType,
+            base64Data: att.base64Data,
+            summary: matched.description || matched.name,
+            isReactionSticker: true,
+          })
+        }
+      }
+    }
+
+    if (!finalReply && turnBag.outboundImages.length === 0) {
       finalReply = "已完成工具执行，但未生成文本回复。"
     }
 
-    const nextHistory = [
-      ...history,
-      { role: "user" as const, content: input.userText },
-      { role: "assistant" as const, content: finalReply },
-    ].slice(-12)
-    this.sessionHistories.set(sessionKey, nextHistory)
+    // Persist multi-speaker turn + compact tool breadcrumbs, then trigger async rolling compaction
+    this.sessions.appendExchange({
+      sessionKey,
+      userId: input.userId,
+      userName: input.userName,
+      messageId: input.sourceMessageId,
+      userText: input.userText,
+      assistantText: finalReply || "[已发送媒体]",
+      toolBreadcrumbs,
+    })
+    void this.sessions.maybeCompactAsync(sessionKey, this.gateway)
+
+    // Update relationship ledger, mood state, and async memory extraction queue
+    const affinityEval = evaluateInteractionAffinityDelta(input.userText)
+    const updatedRel = this.relationships.recordInteraction({
+      scope: sessionKey,
+      userId: input.userId,
+      userName: input.userName,
+      delta: affinityEval.delta,
+      reason: affinityEval.reason,
+    })
+    this.moodEngine.transitionOnTurn({
+      scope: sessionKey,
+      userText: input.userText,
+      seriousOverride: seriousOverrideFinal,
+      isSpamOrAbuse: affinityEval.isSpamOrAbuse,
+      affinityStage: updatedRel.stage,
+    })
+    if (finalReply) {
+      this.memoryLifecycle.enqueueTurn({
+        scope: profileScope,
+        scene: input.scene,
+        groupId: input.groupId,
+        userId: input.userId,
+        userName: input.userName,
+        userRole: callerRole,
+        messageId: input.sourceMessageId || makeId("msg"),
+        userText: input.userText,
+        assistantText: finalReply,
+      })
+    }
 
     let voiceBubble: OutboundVoiceBubble | undefined
     const builtinCfg = this.loadBuiltinConfigRaw()
@@ -1726,6 +2777,7 @@ export class AiRuntime {
       persona.voiceEnabled &&
       builtinCfg.ttsRoute &&
       turnBag.outboundImages.length === 0 &&
+      finalReply &&
       isEligibleForTtsVoice(finalReply)
     ) {
       const ttsProvider = this.listProvidersRaw().find(
@@ -1760,6 +2812,8 @@ export class AiRuntime {
     const delivery = planOutboundDelivery({
       text: finalReply,
       replyToMessageId: input.replyToMessageId,
+      casualCleanMarkdown: !seriousOverrideFinal,
+      stickerTiming,
       outboundImages: turnBag.outboundImages,
       voice: voiceBubble,
     })
@@ -1793,12 +2847,13 @@ export class AiRuntime {
   }
 
   clearSessionHistory(sessionKey: string): void {
-    this.sessionHistories.delete(sessionKey)
+    this.sessions.clearSession(sessionKey)
   }
 
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.memoryLifecycle.close()
     this.reminders.close()
     this.debouncer.disposeAll()
     await this.mcpStdio.closeAll()

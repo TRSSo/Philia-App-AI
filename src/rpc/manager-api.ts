@@ -1,14 +1,21 @@
 import type { Client } from "philia/connect/common"
 import { normalizeRole } from "../capability/types.js"
+import type { PersonaBindingScopeType } from "../persona/types.js"
 import type { AiRuntime } from "../runtime.js"
+import type { MemoryKind, MemoryScope, MemoryStatus } from "../storage/scoped-memory.js"
 
 export function createAiManagerHandles(
   runtime: AiRuntime,
 ): Record<string, (data: any, client: Client) => Promise<unknown>> {
   return {
     "ai.getOverview": async () => runtime.getOverview(),
+    "ai.getTelemetrySummary": async (data: any) => ({
+      telemetry: runtime.getTelemetrySummary({ limit: data?.limit }),
+    }),
 
-    "ai.listProviders": async () => ({ providers: runtime.listProvidersMasked() }),
+    "ai.listProviders": async () => ({
+      providers: runtime.listProvidersMasked(),
+    }),
     "ai.upsertProvider": async (data: any) => ({
       provider: runtime.upsertProvider(data ?? {}),
     }),
@@ -25,7 +32,9 @@ export function createAiManagerHandles(
       routing: runtime.saveRouting(data?.routing ?? data ?? {}),
     }),
 
-    "ai.getBuiltinConfig": async () => ({ config: runtime.getBuiltinConfigMasked() }),
+    "ai.getBuiltinConfig": async () => ({
+      config: runtime.getBuiltinConfigMasked(),
+    }),
     "ai.saveBuiltinConfig": async (data: any) => ({
       config: runtime.saveBuiltinConfig(data?.config ?? data ?? {}),
     }),
@@ -44,13 +53,54 @@ export function createAiManagerHandles(
     }),
 
     "ai.listPersonas": async () => ({ personas: runtime.listPersonas() }),
+    "ai.listPersonaTemplates": async () => ({
+      templates: runtime.listPersonaTemplates(),
+    }),
+    "ai.applyPersonaTemplate": async (data: any) =>
+      runtime.applyPersonaTemplate({
+        templateId: String(data?.templateId ?? data?.id ?? ""),
+        targetId: data?.targetId ? String(data.targetId) : undefined,
+        bindGlobal: Boolean(data?.bindGlobal),
+      }),
     "ai.upsertPersona": async (data: any) => ({
       persona: runtime.upsertPersona(data ?? {}),
     }),
     "ai.deletePersona": async (data: any) => ({
       deleted: runtime.deletePersona(String(data?.id ?? "")),
     }),
-    "ai.listGroupPolicies": async () => ({ policies: runtime.listGroupPolicies() }),
+    "ai.listPersonaBindings": async (data: any) => ({
+      bindings: runtime.personas.listBindings(
+        data?.scopeType ? (String(data.scopeType) as PersonaBindingScopeType) : undefined,
+      ),
+    }),
+    "ai.setPersonaBinding": async (data: any) => ({
+      binding: runtime.personas.setBinding({
+        scopeType: (data?.scopeType || "global") as PersonaBindingScopeType,
+        scopeId: String(data?.scopeId || "default"),
+        personaId: String(data?.personaId ?? ""),
+        updatedBy: String(data?.updatedBy ?? "webui_admin"),
+      }),
+    }),
+    "ai.deletePersonaBinding": async (data: any) => ({
+      deleted: runtime.personas.deleteBinding(
+        (data?.scopeType || "global") as PersonaBindingScopeType,
+        String(data?.scopeId || "default"),
+      ),
+    }),
+    "ai.dryRunChat": async (data: any) =>
+      runtime.dryRunChat({
+        scene: data?.scene === "private" ? "private" : "group",
+        groupId: data?.groupId ? String(data.groupId) : undefined,
+        userId: data?.userId ? String(data.userId) : undefined,
+        userName: data?.userName ? String(data.userName) : undefined,
+        personaId: data?.personaId ? String(data.personaId) : undefined,
+        userText: String(data?.userText ?? ""),
+        executeLlm: Boolean(data?.executeLlm),
+      }),
+
+    "ai.listGroupPolicies": async () => ({
+      policies: runtime.listGroupPolicies(),
+    }),
     "ai.saveGroupPolicy": async (data: any) => ({
       policy: runtime.saveGroupPolicy(data ?? {}),
     }),
@@ -69,7 +119,9 @@ export function createAiManagerHandles(
       capabilities: await runtime.delegates.discoverLivePeerCapabilities(),
     }),
 
-    "ai.listMcpServers": async () => ({ servers: runtime.listMcpServersMasked() }),
+    "ai.listMcpServers": async () => ({
+      servers: runtime.listMcpServersMasked(),
+    }),
     "ai.upsertMcpServer": async (data: any) => ({
       server: runtime.upsertMcpServer(data ?? {}),
     }),
@@ -102,15 +154,103 @@ export function createAiManagerHandles(
       memories: runtime.memories.list({
         scope: data?.scope,
         status: data?.status,
+        kind: data?.kind,
         limit: data?.limit,
       }),
     }),
+    "ai.upsertMemory": async (data: any) => {
+      if (data?.id) {
+        const updated = runtime.memories.updateContent({
+          id: String(data.id),
+          content: data.content ? String(data.content) : undefined,
+          kind: data.kind ? (String(data.kind) as MemoryKind) : undefined,
+          slotKey: data.slotKey === null ? null : data.slotKey ? String(data.slotKey) : undefined,
+          importance: typeof data.importance === "number" ? data.importance : undefined,
+          status: data.status ? (String(data.status) as MemoryStatus) : undefined,
+        })
+        if (updated) return { memory: updated }
+      }
+      const created = runtime.memories.ingest({
+        id: data?.id ? String(data.id) : undefined,
+        scope: (data?.scope || "global_public") as MemoryScope,
+        kind: (data?.kind || "fact") as MemoryKind,
+        content: String(data?.content ?? ""),
+        slotKey: data?.slotKey ? String(data.slotKey) : undefined,
+        subjectUserId: data?.subjectUserId ? String(data.subjectUserId) : undefined,
+        importance: typeof data?.importance === "number" ? data.importance : undefined,
+        sourceUserId: String(data?.sourceUserId ?? "webui_admin"),
+        sourceRole: "owner",
+        forceActive: data?.status !== "staged",
+      })
+      return { memory: created }
+    },
+    "ai.setMemoryStatus": async (data: any) => {
+      const updated = runtime.memories.setStatus(
+        String(data?.id ?? ""),
+        (data?.status || "active") as MemoryStatus,
+      )
+      if (!updated) throw new Error("MEMORY_NOT_FOUND")
+      return { memory: updated }
+    },
     "ai.deleteMemory": async (data: any) => ({
       deleted: runtime.memories.delete(String(data?.id ?? "")),
     }),
 
+    "ai.listUserProfiles": async (data: any) => ({
+      profiles: runtime.profiles.list({
+        scope: data?.scope,
+        userId: data?.userId,
+        limit: data?.limit,
+      }),
+    }),
+    "ai.upsertUserProfile": async (data: any) => ({
+      profile: runtime.profiles.upsert({
+        scope: (data?.scope || `private:${data?.userId ?? "unknown"}`) as MemoryScope,
+        userId: String(data?.userId ?? ""),
+        displayName: data?.displayName ? String(data.displayName) : undefined,
+        summaryText: String(data?.summaryText ?? ""),
+        traits: Array.isArray(data?.traits) ? data.traits.map(String) : undefined,
+        preferences: Array.isArray(data?.preferences) ? data.preferences.map(String) : undefined,
+        topics: Array.isArray(data?.topics) ? data.topics.map(String) : undefined,
+      }),
+    }),
+    "ai.deleteUserProfile": async (data: any) => ({
+      deleted: runtime.profiles.delete(String(data?.scope ?? ""), String(data?.userId ?? "")),
+    }),
+
+    "ai.listRelationships": async (data: any) => ({
+      relationships: runtime.relationships.list({
+        scope: data?.scope,
+        limit: data?.limit,
+      }),
+    }),
+    "ai.upsertRelationship": async (data: any) => ({
+      relationship: runtime.relationships.upsertAdminOverride({
+        scope: String(data?.scope ?? ""),
+        userId: String(data?.userId ?? ""),
+        userName: data?.userName ? String(data.userName) : undefined,
+        affinity: typeof data?.affinity === "number" ? data.affinity : undefined,
+        customNickname: typeof data?.customNickname === "string" ? data.customNickname : undefined,
+        impressionTags: Array.isArray(data?.impressionTags)
+          ? data.impressionTags.map(String)
+          : undefined,
+      }),
+    }),
+    "ai.getMoodState": async (data: any) => ({
+      mood: runtime.moodEngine.getState(String(data?.scope || "global_public")),
+    }),
+
     "ai.listStickers": async (data: any) => ({
-      stickers: runtime.stickers.list({ scope: data?.scope, status: data?.status }),
+      stickers: runtime.stickers.list({
+        scope: data?.scope,
+        status: data?.status,
+      }),
+    }),
+    "ai.listStickerCandidates": async (data: any) => ({
+      candidates: runtime.stickers.listCandidates({
+        scope: data?.scope,
+        status: data?.status,
+      }),
     }),
     "ai.upsertSticker": async (data: any) => ({
       ...runtime.stickers.upsert(data ?? {}),
@@ -120,7 +260,10 @@ export function createAiManagerHandles(
     }),
 
     "ai.listArtifacts": async (data: any) => ({
-      artifacts: runtime.artifacts.list({ scope: data?.scope, limit: data?.limit }),
+      artifacts: runtime.artifacts.list({
+        scope: data?.scope,
+        limit: data?.limit,
+      }),
     }),
     "ai.getArtifactContent": async (data: any) => {
       const found = runtime.artifacts.getContent(String(data?.id ?? ""))
@@ -143,6 +286,7 @@ export function createAiManagerHandles(
         approve: Boolean(data?.approve),
         resolverId: String(data?.resolverId ?? "webui_admin"),
         resolverRole: normalizeRole(String(data?.resolverRole ?? "owner")),
+        isGlobalAdmin: true,
       }),
 
     "ai.listTraces": async (data: any) => ({

@@ -1,3 +1,4 @@
+import crypto from "node:crypto"
 import { sanitizeOutboundText } from "../util.js"
 import { type RenderedCardResult, renderMarkdownCardSvg } from "./card-renderer.js"
 
@@ -8,6 +9,7 @@ export interface OutboundRasterAttachment {
   mimeType: string
   base64Data: string
   summary?: string
+  isReactionSticker?: boolean
 }
 
 export interface OutboundVoiceBubble {
@@ -17,7 +19,12 @@ export interface OutboundVoiceBubble {
 
 export interface PlannedDelivery {
   mode: DeliveryMode
-  segments?: Array<{ text: string; markdown?: string; replyToMessageId?: string }>
+  segments?: Array<{
+    text: string
+    markdown?: string
+    replyToMessageId?: string
+    delayBeforeMs?: number
+  }>
   card?: RenderedCardResult & {
     summaryText: string
     fallbackBoxText: string
@@ -27,7 +34,60 @@ export interface PlannedDelivery {
   forwardNodes?: Array<{ title: string; content: string }>
   attachment?: { filename: string; mimeType: string; dataBase64: string }
   outboundImages?: OutboundRasterAttachment[]
+  stickerTiming?: "before" | "after"
   voice?: OutboundVoiceBubble
+}
+
+const CODE_SPAN_OR_FENCE_RE = /```[\s\S]*?```|`[^`\n]+`/g
+const INLINE_STICKER_RE =
+  /\[(?:表情|表情包|sticker)\s*[:：]\s*([^\][\n]{1,24})\]|<sticker\s+tag=["']([^"'\n]{1,24})["']\s*\/?>/gi
+
+export function extractInlineStickerTags(rawText: string): {
+  cleanText: string
+  stickerTags: string[]
+} {
+  if (!rawText) return { cleanText: "", stickerTags: [] }
+  const nonce = crypto.randomBytes(6).toString("hex")
+  const protectedBlocks: string[] = []
+  const masked = rawText.replace(CODE_SPAN_OR_FENCE_RE, match => {
+    const idx = protectedBlocks.length
+    protectedBlocks.push(match)
+    return `@@CODE_${nonce}_${idx}@@`
+  })
+
+  const stickerTags: string[] = []
+  const stripped = masked.replace(INLINE_STICKER_RE, (_full, g1, g2) => {
+    const tag = String(g1 ?? g2 ?? "").trim()
+    if (tag && !stickerTags.includes(tag)) {
+      stickerTags.push(tag)
+    }
+    return ""
+  })
+
+  const restoreRe = new RegExp(`@@CODE_${nonce}_(\\d+)@@`, "g")
+  const restored = stripped.replace(restoreRe, (_m, idxStr) => {
+    return protectedBlocks[Number(idxStr)] ?? ""
+  })
+
+  return {
+    cleanText: restored.replace(/[ \t]+\n/g, "\n").trim(),
+    stickerTags,
+  }
+}
+
+export function cleanCasualImMarkdown(rawText: string): string {
+  if (!rawText || rawText.length > 360) return rawText
+  if (/```/.test(rawText) || hasMarkdownTable(rawText)) return rawText
+  return rawText
+    .replace(/^#{1,4}\s+/gm, "")
+    .replace(/\*\*([^*\n]{1,48})\*\*/g, "$1")
+    .trim()
+}
+
+export function computeBubblePacingMs(segmentText: string, index: number): number {
+  if (index <= 0) return 0
+  const base = 180 + Math.min(720, Math.round(segmentText.length * 9))
+  return Math.max(180, Math.min(900, base))
 }
 
 function hasMarkdownTable(text: string): boolean {
@@ -141,6 +201,8 @@ export function planOutboundDelivery(opts: {
   replyToMessageId?: string
   cardTitle?: string
   preferCard?: boolean
+  casualCleanMarkdown?: boolean
+  stickerTiming?: "before" | "after"
   attachment?: { filename: string; mimeType: string; dataBase64: string }
   outboundImages?: OutboundRasterAttachment[]
   voice?: OutboundVoiceBubble
@@ -155,26 +217,27 @@ export function planOutboundDelivery(opts: {
     }
   }
 
-  const sanitized = sanitizeOutboundText(opts.text.trim())
+  const rawSanitized = sanitizeOutboundText(opts.text.trim())
 
-  if (opts.preferCard || hasMarkdownTable(sanitized) || hasMultilineCodeBlock(sanitized, 6)) {
-    const card = renderMarkdownCardSvg(sanitized, {
+  if (opts.preferCard || hasMarkdownTable(rawSanitized) || hasMultilineCodeBlock(rawSanitized, 6)) {
+    const card = renderMarkdownCardSvg(rawSanitized, {
       title: opts.cardTitle || "结构化结果",
     })
     return {
       mode: "rendered_card",
       card: {
         ...card,
-        summaryText: sanitized.slice(0, 160),
-        fallbackBoxText: formatMarkdownForPlainIm(sanitized),
-        rawMarkdown: sanitized,
+        summaryText: rawSanitized.slice(0, 160),
+        fallbackBoxText: formatMarkdownForPlainIm(rawSanitized),
+        rawMarkdown: rawSanitized,
       },
       ...(extraImages ? { outboundImages: extraImages } : {}),
+      ...(opts.stickerTiming ? { stickerTiming: opts.stickerTiming } : {}),
     }
   }
 
-  if (sanitized.length > 1200) {
-    const chunks = splitNaturalSegments(sanitized, 8, 600)
+  if (rawSanitized.length > 1200) {
+    const chunks = splitNaturalSegments(rawSanitized, 8, 600)
     return {
       mode: "forward_nodes",
       forwardNodes: chunks.map((c, idx) => ({
@@ -182,17 +245,22 @@ export function planOutboundDelivery(opts: {
         content: c,
       })),
       ...(extraImages ? { outboundImages: extraImages } : {}),
+      ...(opts.stickerTiming ? { stickerTiming: opts.stickerTiming } : {}),
     }
   }
 
-  const segments = splitNaturalSegments(sanitized, 3, 320)
+  const normalized =
+    opts.casualCleanMarkdown !== false ? cleanCasualImMarkdown(rawSanitized) : rawSanitized
+  const segments = splitNaturalSegments(normalized, 3, 320)
   return {
     mode: "plain_segments",
     segments: segments.map((seg, idx) => ({
       text: seg,
+      delayBeforeMs: computeBubblePacingMs(seg, idx),
       ...(idx === 0 && opts.replyToMessageId ? { replyToMessageId: opts.replyToMessageId } : {}),
     })),
     ...(extraImages ? { outboundImages: extraImages } : {}),
+    ...(opts.stickerTiming ? { stickerTiming: opts.stickerTiming } : {}),
     ...(opts.voice ? { voice: opts.voice } : {}),
   }
 }

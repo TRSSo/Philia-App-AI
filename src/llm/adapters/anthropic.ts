@@ -1,4 +1,4 @@
-import { safeFetch } from "../../util.js"
+import { safeFetch, stripTrailingSlashes } from "../../util.js"
 import { canonicalizeTools } from "../prompt-assembler.js"
 import type {
   AdapterCallOptions,
@@ -8,9 +8,18 @@ import type {
   ToolCallItem,
 } from "../types.js"
 
+function resolveAnthropicThinkingBudget(
+  effort?: "off" | "minimal" | "low" | "medium" | "high",
+): number | undefined {
+  if (!effort || effort === "off") return undefined
+  if (effort === "minimal" || effort === "low") return 1024
+  if (effort === "medium") return 2048
+  return 4096
+}
+
 export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<LlmResponse> {
   const { provider, model, request, allowLocalhost, fetchImpl } = opts
-  const cleanBase = provider.baseUrl.replace(/\/+$/, "")
+  const cleanBase = stripTrailingSlashes(provider.baseUrl)
   const baseWithVer = /\/v1$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1`
   const url = `${baseWithVer}/messages`
   const tools = request.tools?.length ? canonicalizeTools(request.tools) : []
@@ -95,9 +104,15 @@ export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<Ll
     }
   }
 
+  const thinkingBudget = resolveAnthropicThinkingBudget(request.reasoningEffort)
+  const baseMaxTokens = request.maxOutputTokens ?? 4096
+  const effectiveMaxTokens = thinkingBudget
+    ? Math.max(baseMaxTokens, thinkingBudget + 1024)
+    : baseMaxTokens
+
   const body: Record<string, unknown> = {
     model,
-    max_tokens: request.maxOutputTokens ?? 2048,
+    max_tokens: effectiveMaxTokens,
     system: [
       {
         type: "text",
@@ -106,12 +121,10 @@ export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<Ll
       },
     ],
     messages,
+    ...(thinkingBudget ? { thinking: { type: "enabled", budget_tokens: thinkingBudget } } : {}),
   }
 
-  if (
-    typeof request.temperature === "number" &&
-    (!request.reasoningEffort || request.reasoningEffort === "off")
-  ) {
+  if (typeof request.temperature === "number" && !thinkingBudget) {
     body.temperature = request.temperature
   }
 
@@ -159,8 +172,8 @@ export async function callAnthropicAdapter(opts: AdapterCallOptions): Promise<Ll
     if (b.type === "thinking") {
       thinking = {
         ...thinking,
-        text: String(b.thinking ?? ""),
-        signature: String(b.signature ?? ""),
+        text: [thinking?.text, String(b.thinking ?? "")].filter(Boolean).join("\n"),
+        signature: String(b.signature ?? thinking?.signature ?? ""),
       }
     } else if (b.type === "redacted_thinking") {
       thinking = {

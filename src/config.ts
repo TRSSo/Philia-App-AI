@@ -197,7 +197,10 @@ export function buildAppConfigSchema(name = "Philia-App-AI"): PhiliaJsonSchema {
           withPhilia(
             Type.Object({
               defaultPersonaName: withPhilia(
-                Type.String({ minLength: 1, default: DEFAULT_AI_SECTION.defaultPersonaName }),
+                Type.String({
+                  minLength: 1,
+                  default: DEFAULT_AI_SECTION.defaultPersonaName,
+                }),
                 {
                   title: "默认助手名称",
                   widget: "text",
@@ -206,7 +209,10 @@ export function buildAppConfigSchema(name = "Philia-App-AI"): PhiliaJsonSchema {
                 },
               ),
               systemPrompt: withPhilia(
-                Type.String({ minLength: 1, default: DEFAULT_AI_SECTION.systemPrompt }),
+                Type.String({
+                  minLength: 1,
+                  default: DEFAULT_AI_SECTION.systemPrompt,
+                }),
                 {
                   title: "默认系统提示词",
                   widget: "text",
@@ -218,7 +224,11 @@ export function buildAppConfigSchema(name = "Philia-App-AI"): PhiliaJsonSchema {
                 withPhilia(
                   Type.Object({
                     debounceIdleMs: withPhilia(
-                      Type.Integer({ minimum: 0, maximum: 15000, default: 2000 }),
+                      Type.Integer({
+                        minimum: 0,
+                        maximum: 15000,
+                        default: 2000,
+                      }),
                       {
                         title: "连续输入合并等待 (ms)",
                         widget: "number",
@@ -226,7 +236,11 @@ export function buildAppConfigSchema(name = "Philia-App-AI"): PhiliaJsonSchema {
                       },
                     ),
                     debounceMaxWaitMs: withPhilia(
-                      Type.Integer({ minimum: 0, maximum: 30000, default: 8000 }),
+                      Type.Integer({
+                        minimum: 0,
+                        maximum: 30000,
+                        default: 8000,
+                      }),
                       {
                         title: "合并最大等待上限 (ms)",
                         widget: "number",

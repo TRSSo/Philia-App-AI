@@ -59,13 +59,19 @@ export class MediaCache {
 
   async ingestSource(
     src: string,
-    opts: { mimeType?: string; allowLocalhost?: boolean; fetchImpl?: typeof fetch } = {},
+    opts: {
+      mimeType?: string
+      allowLocalhost?: boolean
+      fetchImpl?: typeof fetch
+    } = {},
   ): Promise<CachedMediaEntry> {
     if (src.startsWith("data:")) {
-      const m = /^data:([^;,]+)?(?:;base64)?,(.*)$/s.exec(src)
-      if (!m) throw new Error("INVALID_DATA_URI")
-      const mime = m[1] || opts.mimeType || "application/octet-stream"
-      const buf = Buffer.from(m[2], "base64")
+      const commaIdx = src.indexOf(",")
+      if (commaIdx < 5) throw new Error("INVALID_DATA_URI")
+      const header = src.slice(5, commaIdx)
+      const rawMime = header.split(";")[0]?.trim()
+      const mime = rawMime || opts.mimeType || "application/octet-stream"
+      const buf = Buffer.from(src.slice(commaIdx + 1), "base64")
       return this.ingestBuffer(buf, mime)
     }
     if (src.startsWith("base64://")) {
@@ -89,7 +95,12 @@ export class MediaCache {
 
   toAttachment(sha256: string, now = Date.now()): MediaAttachment | undefined {
     const row = this.sqlite.db.prepare("SELECT * FROM media_cache WHERE sha256 = ?").get(sha256) as
-      | { sha256: string; local_path: string; mime_type: string; size_bytes: number }
+      | {
+          sha256: string
+          local_path: string
+          mime_type: string
+          size_bytes: number
+        }
       | undefined
     if (!row || !fs.existsSync(row.local_path)) return undefined
     this.sqlite.db
@@ -114,7 +125,11 @@ export class MediaCache {
       .prepare(
         "SELECT sha256, local_path, size_bytes FROM media_cache ORDER BY last_accessed_at ASC LIMIT 50",
       )
-      .all() as Array<{ sha256: string; local_path: string; size_bytes: number }>
+      .all() as Array<{
+      sha256: string
+      local_path: string
+      size_bytes: number
+    }>
     for (const item of oldest) {
       if (total <= this.maxTotalBytes) break
       try {

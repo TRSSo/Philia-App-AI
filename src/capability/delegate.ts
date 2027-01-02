@@ -183,7 +183,9 @@ export class DomainDelegateManager {
             sideEffects: cap.side_effects || "read_only",
             requiredRole: normalizeRole(cap.required_role),
             requiresApproval: cap.side_effects === "destructive",
-            inputSchema: (cap.input_schema as Record<string, unknown>) ?? { type: "object" },
+            inputSchema: (cap.input_schema as Record<string, unknown>) ?? {
+              type: "object",
+            },
             online: cap.online !== false,
           })
         }
@@ -202,7 +204,10 @@ export class DomainDelegateManager {
     if (!ctx?.api["capability.invoke"]) {
       return {
         ok: false,
-        error: { code: "NO_IMPL_CONNECTED", message: "当前没有已连接的 Philia 协议端" },
+        error: {
+          code: "NO_IMPL_CONNECTED",
+          message: "当前没有已连接的 Philia 协议端",
+        },
         duration_ms: 0,
       }
     }
@@ -403,16 +408,19 @@ export class DomainDelegateManager {
         }
         if (rec.data === "id" && typeof rec.id === "string" && ctx.api.getFile) {
           try {
-            const fileRes = (await ctx.api.getFile({ id: rec.id })) as unknown as Record<
-              string,
-              any
-            >
+            const fileRes = (await ctx.api.getFile({
+              id: rec.id,
+            })) as unknown as Record<string, any>
             if (fileRes?.binary !== undefined) {
               acceptBuffer(decodeWireBinary(fileRes.binary), rec.name, rec.summary)
             } else if (typeof fileRes?.url === "string" && /^https?:\/\//i.test(fileRes.url)) {
               const resp = await safeFetch(
                 fileRes.url,
-                { method: "GET", allowLocalhost: allowLocal, signal: AbortSignal.timeout(10_000) },
+                {
+                  method: "GET",
+                  allowLocalhost: allowLocal,
+                  signal: AbortSignal.timeout(10_000),
+                },
                 this.opts.fetchImpl,
               )
               if (resp.ok) {

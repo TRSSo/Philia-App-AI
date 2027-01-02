@@ -25,7 +25,9 @@ test("MediaCache SHA-256 deduplicates attachments, ArtifactStore offloads & scop
     assert.equal(Buffer.from(att.base64Data, "base64").equals(rawPng), true)
 
     const artifacts = new ArtifactStore(sqlite, dir)
-    const hugeOutput = Array.from({ length: 120 }, (_, i) => `Line ${i}: container healthy`).join("\n")
+    const hugeOutput = Array.from({ length: 120 }, (_, i) => `Line ${i}: container healthy`).join(
+      "\n",
+    )
     const offloaded = artifacts.offloadIfLarge({
       scope: "group:g_100",
       toolName: "ops.logs",

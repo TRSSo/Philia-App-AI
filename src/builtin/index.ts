@@ -15,6 +15,7 @@ export interface BuiltinToolsToggle {
   scheduleReminder: boolean
   sendSticker: boolean
   generateImage: boolean
+  groupRecap: boolean
 }
 
 export interface BuiltinCapabilitiesConfig {
@@ -32,6 +33,7 @@ export const DEFAULT_BUILTIN_CONFIG: BuiltinCapabilitiesConfig = {
     scheduleReminder: true,
     sendSticker: true,
     generateImage: false,
+    groupRecap: true,
   },
   webSearch: {
     provider: "auto",
@@ -54,6 +56,7 @@ export function normalizeBuiltinConfig(
       scheduleReminder: raw?.tools?.scheduleReminder ?? true,
       sendSticker: raw?.tools?.sendSticker ?? true,
       generateImage: raw?.tools?.generateImage ?? false,
+      groupRecap: raw?.tools?.groupRecap ?? true,
     },
     webSearch: {
       provider,
@@ -152,8 +155,14 @@ export function listEnabledBuiltinCapabilityViews(
             type: "string",
             enum: ["now", "calc", "date_diff", "radix"],
           },
-          timezone: { type: "string", description: "IANA 时区，默认 Asia/Shanghai" },
-          expression: { type: "string", description: "算术表达式，如 sqrt(144) + 2^8" },
+          timezone: {
+            type: "string",
+            description: "IANA 时区，默认 Asia/Shanghai",
+          },
+          expression: {
+            type: "string",
+            description: "算术表达式，如 sqrt(144) + 2^8",
+          },
           from: { type: "string" },
           to: { type: "string" },
           value: { type: "string" },
@@ -169,7 +178,7 @@ export function listEnabledBuiltinCapabilityViews(
       id: "builtin.schedule_reminder",
       title: "持久化定时提醒",
       description:
-        "在当前群聊或私聊创建、查看或取消持久化定时提醒（支持 delay_seconds 或 fire_at_ms）",
+        "在当前群聊或私聊创建、查看或取消持久化定时提醒（支持 delay_seconds、fire_at_ms 与 recurrence 周期如 daily@09:00）",
       ownerApp: "Philia-App-AI",
       sideEffects: "write_local",
       requiredRole: "member",
@@ -181,9 +190,41 @@ export function listEnabledBuiltinCapabilityViews(
         properties: {
           action: { type: "string", enum: ["create", "list", "cancel"] },
           message: { type: "string", description: "提醒文本内容" },
-          delay_seconds: { type: "number", description: "相对当前时间的延迟秒数" },
+          delay_seconds: {
+            type: "number",
+            description: "相对当前时间的延迟秒数",
+          },
           fire_at_ms: { type: "number", description: "UTC 毫秒时间戳" },
+          recurrence: {
+            type: "string",
+            description: "可选周期规则：daily@HH:MM、weekly@1..7,HH:MM 或 interval:<秒数>=300>",
+          },
           reminder_id: { type: "string", description: "取消提醒时的提醒单号" },
+        },
+      },
+    })
+  }
+
+  if (cfg.tools.groupRecap) {
+    out.push({
+      id: "builtin.group_recap",
+      title: "群聊爬楼脉络总结",
+      description: "读取当前群聊最近 N 条（10..300）聊天记录并归纳核心话题、参与者观点与未决问题",
+      ownerApp: "Philia-App-AI",
+      sideEffects: "read_only",
+      requiredRole: "member",
+      requiresApproval: false,
+      online: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          count: {
+            type: "integer",
+            minimum: 10,
+            maximum: 300,
+            description: "回溯消息条数，默认 80",
+          },
+          focus_topic: { type: "string", description: "可选关注话题关键词" },
         },
       },
     })
@@ -202,7 +243,10 @@ export function listEnabledBuiltinCapabilityViews(
       inputSchema: {
         type: "object",
         properties: {
-          query: { type: "string", description: "情绪或标签关键词，如 开心、点赞、疑惑" },
+          query: {
+            type: "string",
+            description: "情绪或标签关键词，如 开心、点赞、疑惑",
+          },
         },
       },
     })

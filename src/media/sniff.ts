@@ -123,9 +123,11 @@ export function decodeWireBinary(raw: unknown, maxBytes = 8 * 1024 * 1024): Buff
       return out.byteLength > 0 && out.byteLength <= maxBytes ? out : undefined
     }
     if (trimmed.startsWith("data:")) {
-      const m = /^data:([^;,]+)?(?:;base64)?,(.*)$/s.exec(trimmed)
-      if (!m?.[2] || m[2].length > Math.ceil(maxBytes * 1.4)) return undefined
-      const out = Buffer.from(m[2], "base64")
+      const commaIdx = trimmed.indexOf(",")
+      if (commaIdx < 5) return undefined
+      const payload = trimmed.slice(commaIdx + 1)
+      if (!payload || payload.length > Math.ceil(maxBytes * 1.4)) return undefined
+      const out = Buffer.from(payload, "base64")
       return out.byteLength > 0 && out.byteLength <= maxBytes ? out : undefined
     }
     if (trimmed.length > 0 && trimmed.length <= Math.ceil(maxBytes * 1.4)) {
@@ -134,7 +136,7 @@ export function decodeWireBinary(raw: unknown, maxBytes = 8 * 1024 * 1024): Buff
     }
     return undefined
   }
-  if (typeof raw === "object" && raw !== null) {
+  if (typeof raw === "object") {
     const obj = raw as { type?: unknown; data?: unknown }
     if (obj.type === "Buffer" && Array.isArray(obj.data)) {
       if (obj.data.length === 0 || obj.data.length > maxBytes) return undefined

@@ -63,6 +63,7 @@ export interface TokenUsage {
   inputTokens: number
   outputTokens: number
   cachedTokens?: number
+  reasoningTokens?: number
 }
 
 export interface LlmResponse {
@@ -72,6 +73,7 @@ export interface LlmResponse {
   toolCalls: ToolCallItem[]
   finishReason: FinishReason
   truncatedToolCall: boolean
+  thinkingExhausted?: boolean
   thinking?: ThinkingBlock
   usage?: TokenUsage
 }
